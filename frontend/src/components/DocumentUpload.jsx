@@ -1,0 +1,102 @@
+import { useRef, useState } from 'react';
+
+const ACCEPTED_EXTENSIONS = '.pdf,.docx,.pptx,.txt,.csv,.xlsx,.xls';
+
+export function DocumentUpload({
+  uploading,
+  uploadProgress,
+  uploadError,
+  uploadSuccess,
+  onUpload,
+}) {
+  const fileInputRef = useRef(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const handleFiles = (files) => {
+    if (uploading || !files || files.length === 0) return;
+    onUpload(files[0]);
+  };
+
+  const handleDragOver = (event) => {
+    event.preventDefault();
+    if (!uploading) setIsDragging(true);
+  };
+
+  const handleDragLeave = (event) => {
+    event.preventDefault();
+    setIsDragging(false);
+  };
+
+  const handleDrop = (event) => {
+    event.preventDefault();
+    setIsDragging(false);
+    handleFiles(event.dataTransfer.files);
+  };
+
+  const handleFileChange = (event) => {
+    handleFiles(event.target.files);
+    event.target.value = '';
+  };
+
+  return (
+    <section className="panel" aria-label="Upload Document">
+      <div className="panel__header">
+        <h2 className="panel__title">Upload Document</h2>
+        <span className="panel__meta">
+          Supported: PDF, DOCX, PPTX, TXT, CSV, XLSX, XLS · Max 10 MB
+        </span>
+      </div>
+
+      <div
+        className={`dropzone ${isDragging ? 'dropzone--active' : ''} ${
+          uploading ? 'dropzone--disabled' : ''
+        }`}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_EXTENSIONS}
+          onChange={handleFileChange}
+          disabled={uploading}
+          className="dropzone__input"
+          aria-label="Select document file"
+        />
+
+        <p className="dropzone__text">
+          {uploading
+            ? `Uploading document... ${uploadProgress}%`
+            : 'Drag and drop a document here, or select a file from your computer.'}
+        </p>
+
+        <button
+          type="button"
+          className="btn-primary"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={uploading}
+        >
+          {uploading ? 'Uploading...' : 'Select File'}
+        </button>
+
+        {uploading && (
+          <div className="progress-track" role="progressbar" aria-valuenow={uploadProgress} aria-valuemin={0} aria-valuemax={100}>
+            <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
+          </div>
+        )}
+      </div>
+
+      {uploadSuccess && (
+        <p className="feedback feedback--success" role="status">
+          {uploadSuccess}
+        </p>
+      )}
+      {uploadError && (
+        <p className="feedback feedback--error" role="alert">
+          {uploadError}
+        </p>
+      )}
+    </section>
+  );
+}

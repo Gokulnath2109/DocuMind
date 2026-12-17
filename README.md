@@ -1,0 +1,121 @@
+# DocuMind – RAG-Based Document Intelligence System
+
+A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
+
+> **Current Status:** Modules 1–4 (Project Setup, Upload & File Management, Document Parsing, and Text Cleaning & Chunking) are complete.
+
+---
+
+## Technology Stack
+
+### Current (Modules 1–3)
+- **Frontend:** React 19, Vite, JavaScript
+- **Backend:** Python 3.11+, FastAPI, Uvicorn, Pydantic Settings
+- **Document Parsing:**
+  - PDF: PyMuPDF (`fitz`)
+  - DOCX: `python-docx`
+  - PPTX: `python-pptx`
+  - CSV: Python built-in `csv`
+  - Excel: `openpyxl` (`.xlsx`), `xlrd` (`.xls`)
+  - TXT: UTF-8 / UTF-16 / CP1252 decoding with line-range tracking
+- **Storage & Metadata:** Local filesystem (`storage/documents/`), document metadata (`storage/documents_metadata.json`), extraction results (`storage/extractions/<document_id>.json`)
+- **Testing:** Pytest, HTTPX
+
+### Planned (Future Modules)
+- **Relational Database:** PostgreSQL
+- **Vector Store:** Qdrant
+- **Embeddings:** BGE-small-en-v1.5
+- **LLMs:** Gemini Flash API, Ollama + Qwen 2.5
+
+---
+
+## Supported Formats & Limits
+
+- **Allowed formats:** `.pdf`, `.docx`, `.pptx`, `.txt`, `.csv`, `.xlsx`, `.xls`
+- **Maximum file size:** `10 MB` (`10485760` bytes, configurable via `MAX_UPLOAD_SIZE_BYTES`)
+- **Source attribution preserved per format:**
+  - **PDF:** `page_number`, `total_pages`, document metadata
+  - **DOCX:** `block_type` (`paragraph` / `table`), `paragraph_index` / `table_index`, ordered blocks, document metadata
+  - **PPTX:** `slide_number`, `slide_title`, `has_tables`, `total_slides`, presentation metadata
+  - **TXT:** `line_start`, `line_end`, `encoding`
+  - **CSV:** `row_number`, `headers`, `row_data`
+  - **Excel:** `sheet_name`, `sheet_index`, `row_number`, `headers`, `row_data`, `total_sheets`
+
+---
+
+## Setup & Running
+
+### Backend Setup & Run
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+### Backend Tests
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+### Frontend Setup & Run
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+---
+
+## Available API Endpoints
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | Service health status and metadata |
+| `POST` | `/api/documents/upload` | Upload a single document (`multipart/form-data`, field `file`) |
+| `GET` | `/api/documents` | List metadata for all uploaded documents |
+| `GET` | `/api/documents/{document_id}` | Get metadata for a specific document |
+| `DELETE` | `/api/documents/{document_id}` | Delete stored file, metadata, and extraction output |
+| `POST` | `/api/documents/{document_id}/extract` | Parse stored document and persist structured sections with source metadata |
+| `GET` | `/api/documents/{document_id}/extraction` | Retrieve persisted extraction result for a document |
+| `POST` | `/api/documents/{document_id}/chunk` | Clean & chunk extracted content (accepts optional `{ "chunk_size", "chunk_overlap" }`) |
+| `GET` | `/api/documents/{document_id}/chunks` | Retrieve persisted chunks and metadata for a document |
+| `GET` | `/api/documents/{document_id}/chunks/{chunk_id}` | Inspect a single chunk and its source metadata |
+| `GET` | `/api/docs` | Interactive Swagger UI documentation |
+| `GET` | `/api/redoc` | ReDoc API documentation |
+
+### Example Extraction Response (`POST /api/documents/{document_id}/extract`)
+
+```json
+{
+  "document_id": "550e8400-e29b-41d4-a716-446655440000",
+  "filename": "sample.pdf",
+  "file_type": "pdf",
+  "extraction_status": "completed",
+  "extracted_at": "2026-12-17T07:40:00Z",
+  "total_pages": 2,
+  "total_sections": 2,
+  "document_metadata": {
+    "title": "Sample Report"
+  },
+  "sections": [
+    {
+      "section_index": 1,
+      "content": "Extracted text from page 1...",
+      "source": {
+        "type": "pdf",
+        "page_number": 1
+      }
+    }
+  ]
+}
+```
+
+---
+
+## Known Limitations
+
+- **Image-only / scanned PDFs:** OCR is outside Module 3 scope; PDFs with no extractable text return `422 Unprocessable Entity` (`NO_EXTRACTABLE_TEXT`).
+- **Encrypted PDFs:** Password-protected PDFs are rejected (`422`, `ENCRYPTED_PDF`).
+- **Local JSON persistence:** Metadata and extraction results are stored as local JSON files until PostgreSQL is introduced in a future module.
