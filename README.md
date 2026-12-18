@@ -2,7 +2,7 @@
 
 A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
 
-> **Current Status:** Modules 1–4 are complete; Module 5 (Embedding Generation) is implemented and awaiting manual real-model verification.
+> **Current Status:** Modules 1–5 are implemented; Module 6 (Vector Database Integration with Qdrant) is implemented and awaiting manual real-Qdrant verification.
 
 ---
 
@@ -86,6 +86,9 @@ npm run dev
 | `GET` | `/api/documents/{document_id}/embeddings` | Retrieve document embeddings (`?offset=0&limit=50&include_vectors=false`) |
 | `POST` | `/api/embeddings/query` | Generate a 384-D BGE query embedding (with retrieval instruction prefix) |
 | `GET` | `/api/embeddings/{chunk_id}` | Retrieve a single chunk's embedding record |
+| `POST` | `/api/documents/{document_id}/index` | Upsert document chunk embeddings & payloads into Qdrant |
+| `GET` | `/api/documents/{document_id}/index` | Get Qdrant indexing status and point summaries for a document |
+| `DELETE` | `/api/documents/{document_id}/index` | Delete all Qdrant points for a document |
 | `GET` | `/api/docs` | Interactive Swagger UI documentation |
 | `GET` | `/api/redoc` | ReDoc API documentation |
 
@@ -127,6 +130,14 @@ npm run dev
   ```json
   { "query": "What is retrieval-augmented generation?" }
   ```
+
+---
+
+## Vector Database (Module 6 – Qdrant)
+
+- **Storage mode:** Local persistent Qdrant (`QDRANT_PATH=qdrant`, resolved under `storage/qdrant/`).
+- **Collection:** `documind_chunks` (`QDRANT_COLLECTION_NAME`), `384`-dimensional vectors (`QDRANT_VECTOR_SIZE`), `Cosine` distance, keyword payload index on `document_id`.
+- **Lifecycle:** `POST /api/documents/{id}/index` idempotently upserts points and prunes stale points on re-indexing; `DELETE /api/documents/{id}` deletes Qdrant vectors first so failed cleanups do not leave orphaned vectors.
 
 ---
 

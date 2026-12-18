@@ -1,0 +1,338 @@
+"""Qdrant vector database repository for collection, point, and filter operations."""
+
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from fastapi import status
+from qdrant_client import QdrantClient
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    MatchValue,
+    PayloadSchemaType,
+    PointIdsList,
+    PointStruct,
+    VectorParams,
+)
+
+from app.core.exceptions import AppError
+from app.schemas.vector_index import IndexedPointSummary
+
+_QDRANT_CLIENT_CACHE: Dict[Path, QdrantClient] = {}
+_QDRANT_CLIENT_LOCK = threading.Lock()
+
+
+def get_cached_qdrant_client(qdrant_path: Path) -> QdrantClient:
+    """Thread-safe lazy initializer for local persistent QdrantClient."""
+    resolved = qdrant_path.resolve()
+    client = _QDRANT_CLIENT_CACHE.get(resolved)
+    if client is not None:
+        return client
+
+    with _QDRANT_CLIENT_LOCK:
+        client = _QDRANT_CLIENT_CACHE.get(resolved)
+        if client is not None:
+            return client
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            client = QdrantClient(path=str(resolved))
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_CONNECTION_ERROR",
+                message="Unable to initialize local Qdrant storage.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+        _QDRANT_CLIENT_CACHE[resolved] = client
+        return client
+
+
+def close_cached_qdrant_clients(qdrant_path: Optional[Path] = None) -> None:
+    """Close and evict cached QdrantClient(s) to release local file locks."""
+    with _QDRANT_CLIENT_LOCK:
+        if qdrant_path is not None:
+            resolved = qdrant_path.resolve()
+            client = _QDRANT_CLIENT_CACHE.pop(resolved, None)
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            return
+
+        for client in _QDRANT_CLIENT_CACHE.values():
+            try:
+                client.close()
+            except Exception:
+                pass
+        _QDRANT_CLIENT_CACHE.clear()
+
+
+def point_id_for_chunk(chunk_id: str) -> str:
+    """Return a deterministic valid UUID string for a chunk_id."""
+    try:
+        return str(uuid.UUID(chunk_id))
+    except ValueError:
+        return str(uuid.uuid5(uuid.NAMESPACE_DNS, chunk_id))
+
+
+def _document_filter(document_id: str) -> Filter:
+    return Filter(
+        must=[
+            FieldCondition(
+                key="document_id",
+                match=MatchValue(value=document_id),
+            )
+        ]
+    )
+
+
+class QdrantVectorRepository:
+    """Encapsulates all Qdrant collection, upsert, filter, and delete operations."""
+
+    def __init__(
+        self,
+        client: QdrantClient,
+        collection_name: str,
+        vector_size: int = 384,
+        upsert_batch_size: int = 64,
+    ) -> None:
+        self._client = client
+        self._collection_name = collection_name
+        self._vector_size = vector_size
+        self._upsert_batch_size = upsert_batch_size
+
+    def ensure_collection(self) -> None:
+        """Create the collection if missing, or validate existing collection config."""
+        try:
+            exists = self._client.collection_exists(self._collection_name)
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_CONNECTION_ERROR",
+                message="Failed to inspect Qdrant collection.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        if not exists:
+            try:
+                self._client.create_collection(
+                    collection_name=self._collection_name,
+                    vectors_config=VectorParams(
+                        size=self._vector_size,
+                        distance=Distance.COSINE,
+                    ),
+                )
+                self._client.create_payload_index(
+                    collection_name=self._collection_name,
+                    field_name="document_id",
+                    field_schema=PayloadSchemaType.KEYWORD,
+                )
+                return
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_COLLECTION_ERROR",
+                    message=f"Failed to create Qdrant collection '{self._collection_name}'.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ) from exc
+
+        # Validate existing collection configuration without recreating it.
+        try:
+            info = self._client.get_collection(self._collection_name)
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_CONNECTION_ERROR",
+                message=f"Failed to read configuration for collection '{self._collection_name}'.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        vectors_cfg = info.config.params.vectors
+        if not isinstance(vectors_cfg, VectorParams):
+            raise AppError(
+                code="QDRANT_COLLECTION_MISMATCH",
+                message=f"Collection '{self._collection_name}' uses an unsupported vector schema.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        if vectors_cfg.size != self._vector_size or vectors_cfg.distance != Distance.COSINE:
+            raise AppError(
+                code="QDRANT_COLLECTION_MISMATCH",
+                message=(
+                    f"Collection '{self._collection_name}' configuration mismatch: "
+                    f"expected size={self._vector_size}, distance=Cosine; "
+                    f"got size={vectors_cfg.size}, distance={vectors_cfg.distance}."
+                ),
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+    def _scroll_document_records(
+        self, document_id: str, with_payload: bool
+    ) -> List[Any]:
+        records: List[Any] = []
+        next_offset = None
+        doc_filter = _document_filter(document_id)
+
+        while True:
+            batch, next_offset = self._client.scroll(
+                collection_name=self._collection_name,
+                scroll_filter=doc_filter,
+                limit=100,
+                offset=next_offset,
+                with_payload=with_payload,
+                with_vectors=False,
+            )
+            records.extend(batch)
+            if next_offset is None:
+                break
+        return records
+
+    def upsert_document_points(
+        self,
+        document_id: str,
+        points: Sequence[PointStruct],
+    ) -> Tuple[int, int]:
+        """Idempotently upsert all document points, verify storage, and prune stale points.
+
+        Returns (indexed_count, stale_points_removed).
+        """
+        self.ensure_collection()
+
+        try:
+            existing_records = self._scroll_document_records(document_id, with_payload=False)
+            existing_ids = {str(r.id) for r in existing_records}
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_QUERY_ERROR",
+                message="Failed to inspect existing Qdrant points prior to indexing.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+        new_ids = {str(p.id) for p in points}
+        written_new_ids: List[str] = []
+
+        try:
+            for start in range(0, len(points), self._upsert_batch_size):
+                batch = list(points[start : start + self._upsert_batch_size])
+                self._client.upsert(
+                    collection_name=self._collection_name,
+                    points=batch,
+                    wait=True,
+                )
+                for p in batch:
+                    pid = str(p.id)
+                    if pid not in existing_ids:
+                        written_new_ids.append(pid)
+        except Exception as exc:
+            # Best-effort rollback of newly written points so partial state is not left behind.
+            if written_new_ids:
+                try:
+                    self._client.delete(
+                        collection_name=self._collection_name,
+                        points_selector=PointIdsList(points=written_new_ids),
+                        wait=True,
+                    )
+                except Exception:
+                    pass
+            raise AppError(
+                code="QDRANT_UPSERT_ERROR",
+                message="Failed while upserting vectors into Qdrant.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+        # Verify all expected points are present before pruning stale points or marking indexed.
+        try:
+            verified_records = self._scroll_document_records(document_id, with_payload=False)
+            verified_ids = {str(r.id) for r in verified_records}
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_VERIFICATION_ERROR",
+                message="Failed to verify stored points in Qdrant after upsert.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+        if not new_ids.issubset(verified_ids):
+            raise AppError(
+                code="QDRANT_VERIFICATION_ERROR",
+                message="Qdrant verification failed: not all expected points were persisted.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        stale_ids = sorted(existing_ids - new_ids)
+        if stale_ids:
+            try:
+                self._client.delete(
+                    collection_name=self._collection_name,
+                    points_selector=PointIdsList(points=stale_ids),
+                    wait=True,
+                )
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_DELETE_ERROR",
+                    message="Failed to remove stale Qdrant points after re-indexing.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ) from exc
+
+        return len(points), len(stale_ids)
+
+    def get_document_points(self, document_id: str) -> List[IndexedPointSummary]:
+        """Return all indexed point summaries belonging to a single document."""
+        try:
+            if not self._client.collection_exists(self._collection_name):
+                return []
+            records = self._scroll_document_records(document_id, with_payload=True)
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_QUERY_ERROR",
+                message="Failed to query Qdrant points for document.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+        summaries: List[IndexedPointSummary] = []
+        for rec in records:
+            payload = rec.payload or {}
+            summaries.append(
+                IndexedPointSummary(
+                    point_id=str(rec.id),
+                    document_id=str(payload.get("document_id", document_id)),
+                    chunk_id=str(payload.get("chunk_id", "")),
+                    chunk_index=int(payload.get("chunk_index", 0)),
+                    content=str(payload.get("content", "")),
+                    content_type=str(payload.get("content_type", "text")),
+                    source_metadata=dict(payload.get("source_metadata", {})),
+                    model_name=str(payload.get("model_name", "")),
+                    dimensions=int(payload.get("dimensions", 0)),
+                )
+            )
+
+        summaries.sort(key=lambda item: item.chunk_index)
+        return summaries
+
+    def delete_document_points(self, document_id: str) -> int:
+        """Delete all Qdrant points for a document and return the count deleted."""
+        try:
+            if not self._client.collection_exists(self._collection_name):
+                return 0
+            doc_filter = _document_filter(document_id)
+            count_res = self._client.count(
+                collection_name=self._collection_name,
+                count_filter=doc_filter,
+                exact=True,
+            )
+            existing_count = int(count_res.count)
+            if existing_count == 0:
+                return 0
+
+            self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=FilterSelector(filter=doc_filter),
+                wait=True,
+            )
+            return existing_count
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_DELETE_ERROR",
+                message="Failed to delete document vectors from Qdrant.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc

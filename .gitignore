@@ -44,6 +44,9 @@ storage/chunks/*
 !storage/embeddings/
 storage/embeddings/*
 !storage/embeddings/.gitkeep
+!storage/qdrant/
+storage/qdrant/*
+!storage/qdrant/.gitkeep
 
 # IDE / OS
 .vscode/

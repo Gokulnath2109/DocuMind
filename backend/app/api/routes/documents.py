@@ -1,0 +1,309 @@
+"""Document upload and management API routes."""
+
+from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
+
+from app.core.config import Settings, get_settings
+from app.repositories.chunk_repository import JsonChunkRepository
+from app.repositories.document_repository import JsonDocumentRepository
+from app.repositories.embedding_repository import JsonEmbeddingRepository
+from app.repositories.extraction_repository import JsonExtractionRepository
+from app.repositories.qdrant_repository import (
+    QdrantVectorRepository,
+    get_cached_qdrant_client,
+)
+from app.schemas.chunk import ChunkConfigRequest, ChunkingResult, ChunkRecord
+from app.schemas.document import (
+    DocumentDeleteResponse,
+    DocumentListResponse,
+    DocumentResponse,
+    DocumentUploadResponse,
+)
+from app.schemas.embedding import (
+    DocumentEmbeddingsResponse,
+    EmbedDocumentResponse,
+)
+from app.schemas.extraction import ExtractionResult
+from app.schemas.vector_index import (
+    DocumentIndexDeleteResponse,
+    DocumentIndexResponse,
+    DocumentIndexStatusResponse,
+)
+from app.services.chunking_service import ChunkingService
+from app.services.document_service import DocumentService
+from app.services.embedding_service import EmbeddingService
+from app.services.extraction_service import ExtractionService
+from app.services.storage_service import LocalStorageService
+from app.services.vector_index_service import VectorIndexService
+
+router = APIRouter(prefix="/documents", tags=["Documents"])
+
+
+def get_document_service(
+    settings: Settings = Depends(get_settings),
+) -> DocumentService:
+    """Dependency provider for DocumentService."""
+    storage_service = LocalStorageService(settings)
+    repository = JsonDocumentRepository(settings.metadata_file)
+    extraction_repository = JsonExtractionRepository(settings.extractions_dir)
+    chunk_repository = JsonChunkRepository(settings.chunks_dir)
+    embedding_repository = JsonEmbeddingRepository(settings.embeddings_dir)
+    qdrant_repository = QdrantVectorRepository(
+        client=get_cached_qdrant_client(settings.resolved_qdrant_path),
+        collection_name=settings.qdrant_collection_name,
+        vector_size=settings.qdrant_vector_size,
+        upsert_batch_size=settings.qdrant_upsert_batch_size,
+    )
+    return DocumentService(
+        storage_service=storage_service,
+        repository=repository,
+        extraction_repository=extraction_repository,
+        chunk_repository=chunk_repository,
+        embedding_repository=embedding_repository,
+        qdrant_repository=qdrant_repository,
+    )
+
+
+def get_extraction_service(
+    settings: Settings = Depends(get_settings),
+) -> ExtractionService:
+    """Dependency provider for ExtractionService."""
+    return ExtractionService(
+        settings=settings,
+        document_repository=JsonDocumentRepository(settings.metadata_file),
+        extraction_repository=JsonExtractionRepository(settings.extractions_dir),
+    )
+
+
+def get_chunking_service(
+    settings: Settings = Depends(get_settings),
+) -> ChunkingService:
+    """Dependency provider for ChunkingService."""
+    return ChunkingService(
+        settings=settings,
+        document_repository=JsonDocumentRepository(settings.metadata_file),
+        extraction_repository=JsonExtractionRepository(settings.extractions_dir),
+        chunk_repository=JsonChunkRepository(settings.chunks_dir),
+    )
+
+
+def get_document_embedding_service(
+    settings: Settings = Depends(get_settings),
+) -> EmbeddingService:
+    """Dependency provider for EmbeddingService on document routes."""
+    return EmbeddingService(
+        settings=settings,
+        document_repository=JsonDocumentRepository(settings.metadata_file),
+        chunk_repository=JsonChunkRepository(settings.chunks_dir),
+        embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
+    )
+
+
+def get_vector_index_service(
+    settings: Settings = Depends(get_settings),
+) -> VectorIndexService:
+    """Dependency provider for VectorIndexService."""
+    qdrant_repo = QdrantVectorRepository(
+        client=get_cached_qdrant_client(settings.resolved_qdrant_path),
+        collection_name=settings.qdrant_collection_name,
+        vector_size=settings.qdrant_vector_size,
+        upsert_batch_size=settings.qdrant_upsert_batch_size,
+    )
+    return VectorIndexService(
+        settings=settings,
+        document_repository=JsonDocumentRepository(settings.metadata_file),
+        chunk_repository=JsonChunkRepository(settings.chunks_dir),
+        embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
+        qdrant_repository=qdrant_repo,
+    )
+
+
+@router.post(
+    "/upload",
+    response_model=DocumentUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload Document",
+)
+async def upload_document(
+    file: UploadFile = File(...),
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentUploadResponse:
+    """Upload a single document (PDF, DOCX, TXT, or CSV)."""
+    return await service.upload_document(file)
+
+
+@router.get(
+    "",
+    response_model=DocumentListResponse,
+    summary="List Documents",
+)
+async def list_documents(
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentListResponse:
+    """Return metadata for all uploaded documents."""
+    return service.list_documents()
+
+
+@router.get(
+    "/{document_id}",
+    response_model=DocumentResponse,
+    summary="Get Document Details",
+)
+async def get_document(
+    document_id: str,
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentResponse:
+    """Return metadata for a specific document."""
+    return service.get_document(document_id)
+
+
+@router.delete(
+    "/{document_id}",
+    response_model=DocumentDeleteResponse,
+    summary="Delete Document",
+)
+async def delete_document(
+    document_id: str,
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentDeleteResponse:
+    """Delete a stored document and its metadata."""
+    return service.delete_document(document_id)
+
+
+@router.post(
+    "/{document_id}/extract",
+    response_model=ExtractionResult,
+    summary="Extract Document Text",
+)
+async def extract_document(
+    document_id: str,
+    service: ExtractionService = Depends(get_extraction_service),
+) -> ExtractionResult:
+    """Parse a stored document and return structured text with source metadata."""
+    return service.extract_document(document_id)
+
+
+@router.get(
+    "/{document_id}/extraction",
+    response_model=ExtractionResult,
+    summary="Get Document Extraction Result",
+)
+async def get_document_extraction(
+    document_id: str,
+    service: ExtractionService = Depends(get_extraction_service),
+) -> ExtractionResult:
+    """Retrieve previously extracted text and source metadata for a document."""
+    return service.get_extraction(document_id)
+
+
+@router.post(
+    "/{document_id}/chunk",
+    response_model=ChunkingResult,
+    summary="Clean and Chunk Document",
+)
+async def chunk_document(
+    document_id: str,
+    config: ChunkConfigRequest | None = Body(default=None),
+    service: ChunkingService = Depends(get_chunking_service),
+) -> ChunkingResult:
+    """Clean and chunk an extracted document using default or custom parameters."""
+    return service.chunk_document(document_id, config)
+
+
+@router.get(
+    "/{document_id}/chunks",
+    response_model=ChunkingResult,
+    summary="List Document Chunks",
+)
+async def list_document_chunks(
+    document_id: str,
+    service: ChunkingService = Depends(get_chunking_service),
+) -> ChunkingResult:
+    """Retrieve persisted chunks and metadata for a document."""
+    return service.get_chunks(document_id)
+
+
+@router.get(
+    "/{document_id}/chunks/{chunk_id}",
+    response_model=ChunkRecord,
+    summary="Get Single Chunk Details",
+)
+async def get_document_chunk(
+    document_id: str,
+    chunk_id: str,
+    service: ChunkingService = Depends(get_chunking_service),
+) -> ChunkRecord:
+    """Inspect a single chunk and its source metadata."""
+    return service.get_chunk_by_id(document_id, chunk_id)
+
+
+@router.post(
+    "/{document_id}/embed",
+    response_model=EmbedDocumentResponse,
+    summary="Generate Document Embeddings",
+)
+async def embed_document(
+    document_id: str,
+    service: EmbeddingService = Depends(get_document_embedding_service),
+) -> EmbedDocumentResponse:
+    """Generate and persist 384-D BGE embeddings for all chunks of a document."""
+    return service.embed_document(document_id)
+
+
+@router.get(
+    "/{document_id}/embeddings",
+    response_model=DocumentEmbeddingsResponse,
+    summary="Retrieve Document Embeddings",
+)
+async def get_document_embeddings(
+    document_id: str,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=500),
+    include_vectors: bool = Query(default=False),
+    service: EmbeddingService = Depends(get_document_embedding_service),
+) -> DocumentEmbeddingsResponse:
+    """Retrieve persisted embedding metadata (or full vectors) for a document."""
+    return service.get_document_embeddings(
+        document_id,
+        offset=offset,
+        limit=limit,
+        include_vectors=include_vectors,
+    )
+
+
+@router.post(
+    "/{document_id}/index",
+    response_model=DocumentIndexResponse,
+    summary="Index Document Vectors in Qdrant",
+)
+async def index_document(
+    document_id: str,
+    service: VectorIndexService = Depends(get_vector_index_service),
+) -> DocumentIndexResponse:
+    """Store persisted chunk embeddings and payloads in Qdrant."""
+    return service.index_document(document_id)
+
+
+@router.get(
+    "/{document_id}/index",
+    response_model=DocumentIndexStatusResponse,
+    summary="Get Document Qdrant Index Status",
+)
+async def get_document_index(
+    document_id: str,
+    service: VectorIndexService = Depends(get_vector_index_service),
+) -> DocumentIndexStatusResponse:
+    """Retrieve Qdrant indexing status and point summaries for a document."""
+    return service.get_index_status(document_id)
+
+
+@router.delete(
+    "/{document_id}/index",
+    response_model=DocumentIndexDeleteResponse,
+    summary="Delete Document Vectors from Qdrant",
+)
+async def delete_document_index(
+    document_id: str,
+    service: VectorIndexService = Depends(get_vector_index_service),
+) -> DocumentIndexDeleteResponse:
+    """Remove all indexed Qdrant points for a document."""
+    return service.delete_index(document_id)
