@@ -2,7 +2,7 @@
 
 A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
 
-> **Current Status:** Modules 1–4 (Project Setup, Upload & File Management, Document Parsing, and Text Cleaning & Chunking) are complete.
+> **Current Status:** Modules 1–4 are complete; Module 5 (Embedding Generation) is implemented and awaiting manual real-model verification.
 
 ---
 
@@ -82,6 +82,10 @@ npm run dev
 | `POST` | `/api/documents/{document_id}/chunk` | Clean & chunk extracted content (accepts optional `{ "chunk_size", "chunk_overlap" }`) |
 | `GET` | `/api/documents/{document_id}/chunks` | Retrieve persisted chunks and metadata for a document |
 | `GET` | `/api/documents/{document_id}/chunks/{chunk_id}` | Inspect a single chunk and its source metadata |
+| `POST` | `/api/documents/{document_id}/embed` | Generate & persist 384-D BGE embeddings for document chunks |
+| `GET` | `/api/documents/{document_id}/embeddings` | Retrieve document embeddings (`?offset=0&limit=50&include_vectors=false`) |
+| `POST` | `/api/embeddings/query` | Generate a 384-D BGE query embedding (with retrieval instruction prefix) |
+| `GET` | `/api/embeddings/{chunk_id}` | Retrieve a single chunk's embedding record |
 | `GET` | `/api/docs` | Interactive Swagger UI documentation |
 | `GET` | `/api/redoc` | ReDoc API documentation |
 
@@ -111,6 +115,18 @@ npm run dev
   ]
 }
 ```
+
+---
+
+## Embeddings (Module 5)
+
+- **What embeddings are:** Dense numerical vectors (`384` floats) that represent semantic meaning so future retrieval modules can compare document chunks and user queries in the same vector space.
+- **Model:** `BAAI/bge-small-en-v1.5` via `sentence-transformers` (384 dimensions, runs on `cpu` by default via `EMBEDDING_DEVICE=cpu`).
+- **Query instruction prefix:** Query embeddings automatically prepend `"Represent this sentence for searching relevant passages: "` (document chunk embeddings do not).
+- **Example (`POST /api/embeddings/query`):**
+  ```json
+  { "query": "What is retrieval-augmented generation?" }
+  ```
 
 ---
 

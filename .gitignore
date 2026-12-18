@@ -41,6 +41,9 @@ storage/extractions/*
 !storage/chunks/
 storage/chunks/*
 !storage/chunks/.gitkeep
+!storage/embeddings/
+storage/embeddings/*
+!storage/embeddings/.gitkeep
 
 # IDE / OS
 .vscode/
