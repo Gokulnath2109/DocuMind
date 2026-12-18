@@ -10,8 +10,10 @@ from app.repositories.qdrant_repository import (
     QdrantVectorRepository,
     get_cached_qdrant_client,
 )
+from app.schemas.evaluation import EvaluationRequest, EvaluationResponse
 from app.schemas.retrieval import RetrievalSearchRequest, RetrievalSearchResponse
 from app.services.embedding_service import EmbeddingService
+from app.services.evaluation_service import EvaluationService
 from app.services.retrieval_service import RetrievalService
 
 router = APIRouter(prefix="/retrieval", tags=["Retrieval"])
@@ -43,12 +45,25 @@ def get_retrieval_service(
 @router.post(
     "/search",
     response_model=RetrievalSearchResponse,
-    summary="Semantic Similarity Search",
+    summary="Semantic, Keyword, or Hybrid Retrieval",
 )
 async def semantic_search(
     payload: RetrievalSearchRequest,
     service: RetrievalService = Depends(get_retrieval_service),
 ) -> RetrievalSearchResponse:
-    """Embed a natural-language query and retrieve top-K matching chunks from Qdrant."""
+    """Retrieve matching chunks with optional hybrid fusion, dedup, reranking, and context selection."""
     return service.search(payload)
+
+
+@router.post(
+    "/evaluate",
+    response_model=EvaluationResponse,
+    summary="Evaluate Retrieval Quality",
+)
+async def evaluate_retrieval(
+    payload: EvaluationRequest,
+    service: RetrievalService = Depends(get_retrieval_service),
+) -> EvaluationResponse:
+    """Compute Precision@K, Recall@K, MRR, and NDCG@K over explicit relevance judgments."""
+    return EvaluationService(service).evaluate(payload)
 

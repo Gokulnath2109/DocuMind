@@ -12,6 +12,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    MatchText,
     MatchValue,
     PayloadSchemaType,
     PointIdsList,
@@ -460,3 +461,76 @@ class QdrantVectorRepository:
 
         results.sort(key=lambda r: r.similarity_score, reverse=True)
         return results
+
+    def scroll_keyword_candidates(
+        self,
+        query_terms: Sequence[str],
+        limit: int,
+        filters: Optional[RetrievalFilters] = None,
+    ) -> List[RetrievedChunk]:
+        """Fetch bounded candidate points matching metadata filters and any query term."""
+        try:
+            exists = self._client.collection_exists(self._collection_name)
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_CONNECTION_ERROR",
+                message="Failed to inspect Qdrant collection before keyword search.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        if not exists:
+            raise AppError(
+                code="COLLECTION_NOT_FOUND",
+                message=f"Qdrant collection '{self._collection_name}' does not exist. Index a document first.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not query_terms:
+            return []
+
+        # Include original casing + case variants because Qdrant local-mode MatchText is case-sensitive.
+        text_conditions: List[FieldCondition] = []
+        seen_variants: set[str] = set()
+        for term in query_terms[:10]:
+            for variant in (term, term.lower(), term.capitalize(), term.upper()):
+                if variant and variant not in seen_variants:
+                    seen_variants.add(variant)
+                    text_conditions.append(
+                        FieldCondition(key="content", match=MatchText(text=variant))
+                    )
+
+        base_filter = _build_search_filter(filters)
+        must_conditions: List[Any] = list(base_filter.must) if base_filter and base_filter.must else []
+        must_conditions.append(Filter(should=text_conditions))
+        scroll_filter = Filter(must=must_conditions)
+
+        try:
+            points, _ = self._client.scroll(
+                collection_name=self._collection_name,
+                scroll_filter=scroll_filter,
+                limit=limit,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_SEARCH_ERROR",
+                message="Failed to execute keyword candidate search in Qdrant.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+        candidates: List[RetrievedChunk] = []
+        for pt in points:
+            payload = pt.payload or {}
+            candidates.append(
+                RetrievedChunk(
+                    chunk_id=str(payload.get("chunk_id", pt.id)),
+                    document_id=str(payload.get("document_id", "")),
+                    chunk_index=int(payload.get("chunk_index", 0)),
+                    content=str(payload.get("content", "")),
+                    similarity_score=0.0,
+                    content_type=str(payload.get("content_type", "text")),
+                    source_metadata=dict(payload.get("source_metadata", {})),
+                )
+            )
+        return candidates

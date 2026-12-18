@@ -16,32 +16,49 @@ class RetrievalFilters(BaseModel):
 
 
 class RetrievalSearchRequest(BaseModel):
-    """Request payload for semantic similarity search."""
+    """Request payload for semantic, keyword, or hybrid retrieval."""
 
     query: str
     top_k: Optional[int] = None
     min_score: Optional[float] = None
+    search_mode: Optional[str] = None
+    deduplicate: Optional[bool] = None
+    rerank: Optional[bool] = None
+    select_context: Optional[bool] = None
+    max_context_tokens: Optional[int] = None
+    max_context_chars: Optional[int] = None
+    preserve_document_order: bool = False
     filters: Optional[RetrievalFilters] = None
 
 
 class RetrievedChunk(BaseModel):
-    """A single retrieved chunk with its Qdrant cosine similarity score."""
+    """A single retrieved chunk with similarity, keyword, fused, and rerank scores."""
 
     chunk_id: str
     document_id: str
     chunk_index: int
     content: str
     similarity_score: float
+    keyword_score: Optional[float] = None
+    rrf_score: Optional[float] = None
+    rerank_score: Optional[float] = None
+    retrieval_sources: Optional[List[str]] = None
     content_type: str = "text"
     source_metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class RetrievalSearchResponse(BaseModel):
-    """Structured semantic search response with query metadata and ranked results."""
+    """Structured retrieval response with query metadata and ranked results."""
 
     query: str
     top_k: int
     min_score: Optional[float] = None
+    search_mode: str = "semantic"
+    deduplicated: bool = False
+    reranked: bool = False
+    context_selected: bool = False
+    duplicates_removed: int = 0
+    total_tokens: Optional[int] = None
     filters: Optional[RetrievalFilters] = None
     total_results: int
     results: List[RetrievedChunk] = Field(default_factory=list)

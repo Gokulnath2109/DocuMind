@@ -54,6 +54,22 @@ class Settings(BaseSettings):
     default_top_k: int = 5
     max_top_k: int = 50
     default_min_score: Optional[float] = None
+    default_search_mode: str = "semantic"
+    rrf_k: int = 60
+    hybrid_candidate_multiplier: int = 4
+    hybrid_max_keyword_candidates: int = 100
+    hybrid_semantic_weight: float = 1.0
+    hybrid_keyword_weight: float = 1.0
+    deduplicate_enabled_default: bool = False
+    near_duplicate_threshold: float = 0.85
+    reranker_enabled_default: bool = False
+    reranker_model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_device: str = "cpu"
+    reranker_max_candidates: int = 20
+    context_selection_enabled_default: bool = False
+    max_context_chunks: int = 5
+    max_context_tokens: int = 1500
+    max_context_chars: int = 6000
 
     @property
     def documents_dir(self) -> Path:
@@ -127,13 +143,29 @@ class Settings(BaseSettings):
         "qdrant_upsert_batch_size",
         "default_top_k",
         "max_top_k",
+        "rrf_k",
+        "hybrid_candidate_multiplier",
+        "hybrid_max_keyword_candidates",
+        "reranker_max_candidates",
+        "max_context_chunks",
+        "max_context_tokens",
+        "max_context_chars",
     )
     @classmethod
     def validate_positive_embedding_ints(cls, value: int) -> int:
-        """Ensure vector dimensions, batch sizes, and top_k limits are positive integers."""
+        """Ensure vector dimensions, batch sizes, and retrieval limits are positive integers."""
         if value <= 0:
-            raise ValueError("Dimensions, batch sizes, and top_k limits must be > 0.")
+            raise ValueError("Dimensions, batch sizes, and retrieval limits must be > 0.")
         return value
+
+    @field_validator("default_search_mode", mode="before")
+    @classmethod
+    def validate_default_search_mode(cls, value: str) -> str:
+        """Ensure default_search_mode is semantic, keyword, or hybrid."""
+        normalized = str(value).strip().lower()
+        if normalized not in {"semantic", "keyword", "hybrid"}:
+            raise ValueError("default_search_mode must be 'semantic', 'keyword', or 'hybrid'.")
+        return normalized
 
     @field_validator("default_min_score")
     @classmethod

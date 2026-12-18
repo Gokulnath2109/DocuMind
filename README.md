@@ -2,7 +2,7 @@
 
 A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
 
-> **Current Status:** Modules 1–6 are complete; Module 7 (Semantic Retrieval) is implemented and awaiting manual Swagger verification.
+> **Current Status:** Modules 1–8 (Setup, Upload, Parsing, Chunking, Embeddings, Qdrant, Semantic Retrieval, and Retrieval Optimization) are complete.
 
 ---
 
@@ -89,7 +89,8 @@ npm run dev
 | `POST` | `/api/documents/{document_id}/index` | Upsert document chunk embeddings & payloads into Qdrant |
 | `GET` | `/api/documents/{document_id}/index` | Get Qdrant indexing status and point summaries for a document |
 | `DELETE` | `/api/documents/{document_id}/index` | Delete all Qdrant points for a document |
-| `POST` | `/api/retrieval/search` | Semantic similarity search (`query`, `top_k`, `min_score`, `filters`) |
+| `POST` | `/api/retrieval/search` | Retrieval (`semantic`, `keyword`, or `hybrid`) with optional dedup, reranking & context selection |
+| `POST` | `/api/retrieval/evaluate` | Evaluate retrieval quality (Precision@K, Recall@K, MRR, NDCG@K) |
 | `GET` | `/api/docs` | Interactive Swagger UI documentation |
 | `GET` | `/api/redoc` | ReDoc API documentation |
 
@@ -148,6 +149,16 @@ npm run dev
 - **Score semantics:** Qdrant `Distance.COSINE` returns cosine similarity in `[-1.0, 1.0]` (higher is more similar).
 - **Defaults:** `DEFAULT_TOP_K=5`, `MAX_TOP_K=50`, `DEFAULT_MIN_SCORE` unset (`None`, no threshold unless specified).
 - **Filters (`filters`):** Optional `document_id`, `content_type`, `page_number`, `slide_number`, `sheet_name` combined with `AND`.
+
+---
+
+## Retrieval Optimization (Module 8)
+
+- **Hybrid Search:** `search_mode="hybrid"` combines Qdrant cosine search with bounded BM25 keyword search via Reciprocal Rank Fusion (`RRF_K=60`).
+- **Duplicate Handling:** `deduplicate=true` removes exact & near-duplicate chunks (`Jaccard >= 0.85`) within the same document while preserving cross-document matches.
+- **Reranking:** `rerank=true` scores top candidates with local CPU `cross-encoder/ms-marco-MiniLM-L-6-v2` (lazy-loaded & thread-safe cached).
+- **Context Selection:** `select_context=true` enforces `max_context_chunks` (`5`), `max_context_tokens` (`1500`), and `max_context_chars` (`6000`).
+- **Evaluation:** `POST /api/retrieval/evaluate` computes `Precision@K`, `Recall@K`, `MRR`, and `NDCG@K` from explicit ground-truth relevance judgments.
 
 ---
 
