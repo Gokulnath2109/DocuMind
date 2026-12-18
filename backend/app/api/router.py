@@ -2,9 +2,10 @@
 
 from fastapi import APIRouter
 
-from app.api.routes import documents, embeddings, health
+from app.api.routes import documents, embeddings, health, retrieval
 
 api_router = APIRouter(prefix="/api")
 api_router.include_router(health.router)
 api_router.include_router(documents.router)
 api_router.include_router(embeddings.router)
+api_router.include_router(retrieval.router)

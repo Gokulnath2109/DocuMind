@@ -20,6 +20,7 @@ from qdrant_client.models import (
 )
 
 from app.core.exceptions import AppError
+from app.schemas.retrieval import RetrievalFilters, RetrievedChunk
 from app.schemas.vector_index import IndexedPointSummary
 
 _QDRANT_CLIENT_CACHE: Dict[Path, QdrantClient] = {}
@@ -88,6 +89,69 @@ def _document_filter(document_id: str) -> Filter:
             )
         ]
     )
+
+
+def _build_search_filter(filters: Optional[RetrievalFilters]) -> Optional[Filter]:
+    """Build a Qdrant Filter combining all requested metadata filters with AND."""
+    if filters is None:
+        return None
+
+    must_conditions: List[Any] = []
+    if filters.document_id is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="document_id",
+                match=MatchValue(value=filters.document_id),
+            )
+        )
+    if filters.content_type is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="content_type",
+                match=MatchValue(value=filters.content_type),
+            )
+        )
+    if filters.page_number is not None:
+        must_conditions.append(
+            Filter(
+                should=[
+                    FieldCondition(
+                        key="source_metadata.page_number",
+                        match=MatchValue(value=filters.page_number),
+                    ),
+                    FieldCondition(
+                        key="source_metadata.page_numbers",
+                        match=MatchValue(value=filters.page_number),
+                    ),
+                ]
+            )
+        )
+    if filters.slide_number is not None:
+        must_conditions.append(
+            Filter(
+                should=[
+                    FieldCondition(
+                        key="source_metadata.slide_number",
+                        match=MatchValue(value=filters.slide_number),
+                    ),
+                    FieldCondition(
+                        key="source_metadata.slide_numbers",
+                        match=MatchValue(value=filters.slide_number),
+                    ),
+                ]
+            )
+        )
+    if filters.sheet_name is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.sheet_name",
+                match=MatchValue(value=filters.sheet_name),
+            )
+        )
+
+    if not must_conditions:
+        return None
+    return Filter(must=must_conditions)
 
 
 class QdrantVectorRepository:
@@ -336,3 +400,63 @@ class QdrantVectorRepository:
                 message="Failed to delete document vectors from Qdrant.",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             ) from exc
+
+    def search_points(
+        self,
+        query_vector: Sequence[float],
+        top_k: int,
+        min_score: Optional[float] = None,
+        filters: Optional[RetrievalFilters] = None,
+    ) -> List[RetrievedChunk]:
+        """Search Qdrant for the top-K most similar points matching optional filters."""
+        try:
+            exists = self._client.collection_exists(self._collection_name)
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_CONNECTION_ERROR",
+                message="Failed to inspect Qdrant collection before search.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
+        if not exists:
+            raise AppError(
+                code="COLLECTION_NOT_FOUND",
+                message=f"Qdrant collection '{self._collection_name}' does not exist. Index a document first.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        query_filter = _build_search_filter(filters)
+        try:
+            response = self._client.query_points(
+                collection_name=self._collection_name,
+                query=list(query_vector),
+                query_filter=query_filter,
+                limit=top_k,
+                score_threshold=min_score,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception as exc:
+            raise AppError(
+                code="QDRANT_SEARCH_ERROR",
+                message="Failed to execute semantic search in Qdrant.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+        results: List[RetrievedChunk] = []
+        for pt in response.points:
+            payload = pt.payload or {}
+            results.append(
+                RetrievedChunk(
+                    chunk_id=str(payload.get("chunk_id", pt.id)),
+                    document_id=str(payload.get("document_id", "")),
+                    chunk_index=int(payload.get("chunk_index", 0)),
+                    content=str(payload.get("content", "")),
+                    similarity_score=float(pt.score),
+                    content_type=str(payload.get("content_type", "text")),
+                    source_metadata=dict(payload.get("source_metadata", {})),
+                )
+            )
+
+        results.sort(key=lambda r: r.similarity_score, reverse=True)
+        return results

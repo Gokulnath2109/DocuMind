@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, List
+from typing import Annotated, List, Optional
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     qdrant_collection_name: str = "documind_chunks"
     qdrant_vector_size: int = 384
     qdrant_upsert_batch_size: int = 64
+    default_top_k: int = 5
+    max_top_k: int = 50
+    default_min_score: Optional[float] = None
 
     @property
     def documents_dir(self) -> Path:
@@ -122,12 +125,22 @@ class Settings(BaseSettings):
         "embedding_batch_size",
         "qdrant_vector_size",
         "qdrant_upsert_batch_size",
+        "default_top_k",
+        "max_top_k",
     )
     @classmethod
     def validate_positive_embedding_ints(cls, value: int) -> int:
-        """Ensure vector dimensions and batch sizes are positive integers."""
+        """Ensure vector dimensions, batch sizes, and top_k limits are positive integers."""
         if value <= 0:
-            raise ValueError("Dimensions and batch sizes must be > 0.")
+            raise ValueError("Dimensions, batch sizes, and top_k limits must be > 0.")
+        return value
+
+    @field_validator("default_min_score")
+    @classmethod
+    def validate_default_min_score(cls, value: Optional[float]) -> Optional[float]:
+        """Ensure default_min_score is within cosine similarity bounds [-1.0, 1.0]."""
+        if value is not None and (value < -1.0 or value > 1.0):
+            raise ValueError("default_min_score must be between -1.0 and 1.0.")
         return value
 
     @field_validator("cors_origins", mode="before")

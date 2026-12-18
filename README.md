@@ -2,7 +2,7 @@
 
 A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
 
-> **Current Status:** Modules 1–5 are implemented; Module 6 (Vector Database Integration with Qdrant) is implemented and awaiting manual real-Qdrant verification.
+> **Current Status:** Modules 1–6 are complete; Module 7 (Semantic Retrieval) is implemented and awaiting manual Swagger verification.
 
 ---
 
@@ -89,6 +89,7 @@ npm run dev
 | `POST` | `/api/documents/{document_id}/index` | Upsert document chunk embeddings & payloads into Qdrant |
 | `GET` | `/api/documents/{document_id}/index` | Get Qdrant indexing status and point summaries for a document |
 | `DELETE` | `/api/documents/{document_id}/index` | Delete all Qdrant points for a document |
+| `POST` | `/api/retrieval/search` | Semantic similarity search (`query`, `top_k`, `min_score`, `filters`) |
 | `GET` | `/api/docs` | Interactive Swagger UI documentation |
 | `GET` | `/api/redoc` | ReDoc API documentation |
 
@@ -138,6 +139,15 @@ npm run dev
 - **Storage mode:** Local persistent Qdrant (`QDRANT_PATH=qdrant`, resolved under `storage/qdrant/`).
 - **Collection:** `documind_chunks` (`QDRANT_COLLECTION_NAME`), `384`-dimensional vectors (`QDRANT_VECTOR_SIZE`), `Cosine` distance, keyword payload index on `document_id`.
 - **Lifecycle:** `POST /api/documents/{id}/index` idempotently upserts points and prunes stale points on re-indexing; `DELETE /api/documents/{id}` deletes Qdrant vectors first so failed cleanups do not leave orphaned vectors.
+
+---
+
+## Semantic Retrieval (Module 7)
+
+- **Endpoint:** `POST /api/retrieval/search`
+- **Score semantics:** Qdrant `Distance.COSINE` returns cosine similarity in `[-1.0, 1.0]` (higher is more similar).
+- **Defaults:** `DEFAULT_TOP_K=5`, `MAX_TOP_K=50`, `DEFAULT_MIN_SCORE` unset (`None`, no threshold unless specified).
+- **Filters (`filters`):** Optional `document_id`, `content_type`, `page_number`, `slide_number`, `sheet_name` combined with `AND`.
 
 ---
 
