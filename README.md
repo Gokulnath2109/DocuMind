@@ -162,6 +162,27 @@ npm run dev
 
 ---
 
+## LLM Integration & RAG Generation (Module 9)
+
+- **Architecture:** Provider-independent `BaseLLMProvider` interface (`backend/app/llm/base.py`) with async `httpx` implementations for **Gemini Flash** (`gemini-3.5-flash-lite`) and **Ollama + Qwen** (`qwen2.5:3b`), centralized `create_llm_provider` factory (no silent fallback on failure), and separated RAG prompt templates (`backend/app/prompts/rag_prompts.py`).
+- **Pipeline:** `POST /api/generation/answer` runs Modules 7 & 8 retrieval (`semantic`/`keyword`/`hybrid`, optional `deduplicate`, `rerank`, `select_context`) -> checks empty results and `confidence_threshold` -> constructs a context-grounded prompt isolating trusted instructions from untrusted document chunks -> calls the selected LLM -> returns the answer with traceable `sources` citations.
+- **Gemini Setup:** Set `DEFAULT_LLM_PROVIDER=gemini`, `GEMINI_API_KEY=<your-key>` (backend `.env` only, never `VITE_*`), and `GEMINI_MODEL=gemini-3.5-flash-lite`.
+- **Ollama + Qwen Setup:** Install Ollama locally, pull a Qwen model (e.g., `ollama pull qwen2.5:3b`), and set `DEFAULT_LLM_PROVIDER=ollama`, `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=qwen2.5:3b`.
+- **Example (`POST /api/generation/answer`):**
+  ```json
+  {
+    "question": "How is the dataset stored?",
+    "search_mode": "hybrid",
+    "top_k": 5,
+    "rerank": true,
+    "select_context": true,
+    "provider": "gemini"
+  }
+  ```
+- **Hallucination-Control Limitations:** Prompting and confidence thresholds mitigate—but do not mathematically eliminate—hallucinations. Models can still misinterpret complex tables or multi-hop context; always inspect the returned `sources` citations and `insufficient_context` flag.
+
+---
+
 ## Known Limitations
 
 - **Image-only / scanned PDFs:** OCR is outside Module 3 scope; PDFs with no extractable text return `422 Unprocessable Entity` (`NO_EXTRACTABLE_TEXT`).

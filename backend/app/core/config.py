@@ -70,6 +70,16 @@ class Settings(BaseSettings):
     max_context_chunks: int = 5
     max_context_tokens: int = 1500
     max_context_chars: int = 6000
+    default_llm_provider: str = "gemini"
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_api_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:3b"
+    llm_temperature: float = 0.2
+    llm_max_output_tokens: int = 1024
+    llm_timeout_seconds: float = 30.0
+    retrieval_confidence_threshold: Optional[float] = None
 
     @property
     def documents_dir(self) -> Path:
@@ -150,6 +160,7 @@ class Settings(BaseSettings):
         "max_context_chunks",
         "max_context_tokens",
         "max_context_chars",
+        "llm_max_output_tokens",
     )
     @classmethod
     def validate_positive_embedding_ints(cls, value: int) -> int:
@@ -157,6 +168,50 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("Dimensions, batch sizes, and retrieval limits must be > 0.")
         return value
+
+    @field_validator("default_llm_provider", mode="before")
+    @classmethod
+    def validate_default_llm_provider(cls, value: str) -> str:
+        """Ensure default_llm_provider is 'gemini' or 'ollama'."""
+        normalized = str(value).strip().lower()
+        if normalized not in {"gemini", "ollama"}:
+            raise ValueError("default_llm_provider must be 'gemini' or 'ollama'.")
+        return normalized
+
+    @field_validator("llm_temperature")
+    @classmethod
+    def validate_llm_temperature(cls, value: float) -> float:
+        """Ensure llm_temperature is between 0.0 and 2.0."""
+        if not 0.0 <= value <= 2.0:
+            raise ValueError("llm_temperature must be between 0.0 and 2.0.")
+        return value
+
+    @field_validator("llm_timeout_seconds")
+    @classmethod
+    def validate_llm_timeout_seconds(cls, value: float) -> float:
+        """Ensure llm_timeout_seconds is greater than 0."""
+        if value <= 0.0:
+            raise ValueError("llm_timeout_seconds must be greater than 0.")
+        return value
+
+    @field_validator("retrieval_confidence_threshold", mode="before")
+    @classmethod
+    def validate_retrieval_confidence_threshold(
+        cls, value: Optional[float | str]
+    ) -> Optional[float]:
+        """Ensure retrieval_confidence_threshold is None or within [-1.0, 1.0]."""
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            value = float(stripped)
+        if value < -1.0 or value > 1.0:
+            raise ValueError(
+                "retrieval_confidence_threshold must be between -1.0 and 1.0."
+            )
+        return float(value)
 
     @field_validator("default_search_mode", mode="before")
     @classmethod
