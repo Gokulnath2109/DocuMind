@@ -58,6 +58,7 @@ class OllamaLLMProvider(BaseLLMProvider):
         payload: Dict[str, Any] = {
             "model": self._model,
             "stream": False,
+            "keep_alive": "10m",
             "messages": [
                 {"role": "system", "content": request.system_prompt},
                 {"role": "user", "content": request.user_prompt},

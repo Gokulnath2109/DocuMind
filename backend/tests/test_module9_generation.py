@@ -18,7 +18,7 @@ from app.main import create_app
 from app.prompts.rag_prompts import INSUFFICIENT_CONTEXT_ANSWER, build_rag_prompt
 from app.schemas.generation import GenerationRequest
 from app.schemas.retrieval import RetrievalSearchResponse, RetrievedChunk
-from app.services.generation_service import GenerationService
+from app.services.generation_service import GenerationService, _is_insufficient_answer
 
 
 def _sample_chunks() -> List[RetrievedChunk]:
@@ -374,3 +374,23 @@ def test_audit_regressions_gemini_null_content_delimiter_escaping_and_keyword_th
         assert any("keyword-only" in w for w in kw_resp.warnings)
 
     asyncio.run(_run())
+
+
+def test_insufficient_answer_detection_variants_and_no_false_positives() -> None:
+    refusal_variants = [
+        "The provided documents do not contain sufficient information to answer this question.",
+        "The provided documents do not contain enough information to answer this question.",
+        "There is not enough information in the provided context.",
+        "This cannot be answered from the provided documents.",
+        "That detail is not mentioned in the provided documents.",
+    ]
+    for text in refusal_variants:
+        assert _is_insufficient_answer(text) is True
+
+    grounded_answers = [
+        "The dataset contains enough records (20,000 rows) for statistical analysis [Source 1].",
+        "The information in Source 2 shows 92-95% accuracy [Source 2].",
+        "The system uses a flat CSV file rather than a relational database [Source 1].",
+    ]
+    for text in grounded_answers:
+        assert _is_insufficient_answer(text) is False

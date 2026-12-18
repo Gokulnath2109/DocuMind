@@ -16,6 +16,7 @@ from app.core.keyword_search import (
     score_bm25,
     tokenize_keywords,
 )
+from app.core.timing import get_current_timer
 from app.repositories.qdrant_repository import QdrantVectorRepository
 from app.schemas.retrieval import (
     RetrievalFilters,
@@ -162,7 +163,12 @@ class RetrievalService:
         min_score: Optional[float],
         filters: Optional[RetrievalFilters],
     ) -> list[RetrievedChunk]:
-        query_embedding = self._embedding_service.embed_query(query)
+        timer = get_current_timer()
+        if timer is not None:
+            with timer.measure("query_embedding_ms"):
+                query_embedding = self._embedding_service.embed_query(query)
+        else:
+            query_embedding = self._embedding_service.embed_query(query)
         if len(query_embedding.vector) != self._settings.qdrant_vector_size:
             raise AppError(
                 code="INVALID_QUERY_VECTOR",
@@ -173,6 +179,14 @@ class RetrievalService:
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
+        if timer is not None:
+            with timer.measure("semantic_retrieval_ms"):
+                return self._qdrant_repository.search_points(
+                    query_vector=query_embedding.vector,
+                    top_k=limit,
+                    min_score=min_score,
+                    filters=filters,
+                )
         return self._qdrant_repository.search_points(
             query_vector=query_embedding.vector,
             top_k=limit,
@@ -255,6 +269,7 @@ class RetrievalService:
             else effective_top_k
         )
 
+        timer = get_current_timer()
         if effective_mode == "semantic":
             results = self._run_semantic_search(
                 query=cleaned_query,
@@ -263,11 +278,19 @@ class RetrievalService:
                 filters=normalized_filters,
             )
         elif effective_mode == "keyword":
-            results = self._run_keyword_search(
-                query=cleaned_query,
-                top_k=fetch_k,
-                filters=normalized_filters,
-            )
+            if timer is not None:
+                with timer.measure("keyword_retrieval_ms"):
+                    results = self._run_keyword_search(
+                        query=cleaned_query,
+                        top_k=fetch_k,
+                        filters=normalized_filters,
+                    )
+            else:
+                results = self._run_keyword_search(
+                    query=cleaned_query,
+                    top_k=fetch_k,
+                    filters=normalized_filters,
+                )
         else:
             candidate_k = min(
                 self._settings.max_top_k,
@@ -279,33 +302,65 @@ class RetrievalService:
                 min_score=effective_min_score,
                 filters=normalized_filters,
             )
-            keyword_results = self._run_keyword_search(
-                query=cleaned_query,
-                top_k=candidate_k,
-                filters=normalized_filters,
-            )
-            results = reciprocal_rank_fusion(
-                semantic_results=semantic_results,
-                keyword_results=keyword_results,
-                top_k=fetch_k,
-                rrf_k=self._settings.rrf_k,
-                semantic_weight=self._settings.hybrid_semantic_weight,
-                keyword_weight=self._settings.hybrid_keyword_weight,
-            )
+            if timer is not None:
+                with timer.measure("keyword_retrieval_ms"):
+                    keyword_results = self._run_keyword_search(
+                        query=cleaned_query,
+                        top_k=candidate_k,
+                        filters=normalized_filters,
+                    )
+                with timer.measure("hybrid_fusion_ms"):
+                    results = reciprocal_rank_fusion(
+                        semantic_results=semantic_results,
+                        keyword_results=keyword_results,
+                        top_k=fetch_k,
+                        rrf_k=self._settings.rrf_k,
+                        semantic_weight=self._settings.hybrid_semantic_weight,
+                        keyword_weight=self._settings.hybrid_keyword_weight,
+                    )
+            else:
+                keyword_results = self._run_keyword_search(
+                    query=cleaned_query,
+                    top_k=candidate_k,
+                    filters=normalized_filters,
+                )
+                results = reciprocal_rank_fusion(
+                    semantic_results=semantic_results,
+                    keyword_results=keyword_results,
+                    top_k=fetch_k,
+                    rrf_k=self._settings.rrf_k,
+                    semantic_weight=self._settings.hybrid_semantic_weight,
+                    keyword_weight=self._settings.hybrid_keyword_weight,
+                )
 
         duplicates_removed = 0
         if use_dedup and results:
-            results, duplicates_removed = deduplicate_chunks(
-                results,
-                near_duplicate_threshold=self._settings.near_duplicate_threshold,
-            )
+            if timer is not None:
+                with timer.measure("deduplication_ms"):
+                    results, duplicates_removed = deduplicate_chunks(
+                        results,
+                        near_duplicate_threshold=self._settings.near_duplicate_threshold,
+                    )
+            else:
+                results, duplicates_removed = deduplicate_chunks(
+                    results,
+                    near_duplicate_threshold=self._settings.near_duplicate_threshold,
+                )
 
         if use_rerank and results:
-            results = self._reranker.rerank(
-                query=cleaned_query,
-                chunks=results,
-                top_n=effective_top_k,
-            )
+            if timer is not None:
+                with timer.measure("reranking_ms"):
+                    results = self._reranker.rerank(
+                        query=cleaned_query,
+                        chunks=results,
+                        top_n=effective_top_k,
+                    )
+            else:
+                results = self._reranker.rerank(
+                    query=cleaned_query,
+                    chunks=results,
+                    top_n=effective_top_k,
+                )
         else:
             results = results[:effective_top_k]
 
@@ -327,13 +382,23 @@ class RetrievalService:
                     message="max_context_tokens and max_context_chars must be > 0.",
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
-            results, total_tokens = select_context_chunks(
-                results,
-                max_chunks=min(effective_top_k, self._settings.max_context_chunks),
-                max_tokens=max_tok,
-                max_chars=max_chr,
-                preserve_document_order=request.preserve_document_order,
-            )
+            if timer is not None:
+                with timer.measure("context_selection_ms"):
+                    results, total_tokens = select_context_chunks(
+                        results,
+                        max_chunks=min(effective_top_k, self._settings.max_context_chunks),
+                        max_tokens=max_tok,
+                        max_chars=max_chr,
+                        preserve_document_order=request.preserve_document_order,
+                    )
+            else:
+                results, total_tokens = select_context_chunks(
+                    results,
+                    max_chunks=min(effective_top_k, self._settings.max_context_chunks),
+                    max_tokens=max_tok,
+                    max_chars=max_chr,
+                    preserve_document_order=request.preserve_document_order,
+                )
 
         return RetrievalSearchResponse(
             query=cleaned_query,

@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     llm_max_output_tokens: int = 1024
     llm_timeout_seconds: float = 30.0
     retrieval_confidence_threshold: Optional[float] = None
+    conversation_history_window: int = 6
+    max_history_tokens: int = 500
+    max_history_chars: int = 2000
+    followup_rewriting_enabled_default: bool = True
 
     @property
     def documents_dir(self) -> Path:
@@ -100,6 +104,11 @@ class Settings(BaseSettings):
     def embeddings_dir(self) -> Path:
         """Directory where document chunk embeddings are stored."""
         return self.resolved_storage_dir / "embeddings"
+
+    @property
+    def conversations_dir(self) -> Path:
+        """Directory where persistent conversation metadata and messages are stored."""
+        return self.resolved_storage_dir / "conversations"
 
     @property
     def resolved_qdrant_path(self) -> Path:
@@ -161,6 +170,9 @@ class Settings(BaseSettings):
         "max_context_tokens",
         "max_context_chars",
         "llm_max_output_tokens",
+        "conversation_history_window",
+        "max_history_tokens",
+        "max_history_chars",
     )
     @classmethod
     def validate_positive_embedding_ints(cls, value: int) -> int:

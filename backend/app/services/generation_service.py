@@ -43,13 +43,21 @@ def _to_source_citation(
 
 
 def _is_insufficient_answer(answer_text: str) -> bool:
-    normalized = answer_text.lower()
+    normalized = " ".join(answer_text.lower().split())
     markers = (
         "do not contain sufficient information",
         "does not contain sufficient information",
-        "insufficient information",
+        "do not contain enough information",
+        "does not contain enough information",
+        "not enough information to answer",
         "not enough information in the provided",
+        "insufficient information to answer",
+        "insufficient information in the provided",
         "cannot determine from the provided",
+        "cannot be answered from the provided",
+        "no information in the provided documents",
+        "not mentioned in the provided documents",
+        "not provided in the context",
     )
     return any(marker in normalized for marker in markers)
 
@@ -68,7 +76,10 @@ class GenerationService:
         self._provider_factory = provider_factory or create_llm_provider
 
     async def generate_answer(
-        self, request: GenerationRequest
+        self,
+        request: GenerationRequest,
+        retrieval_query: Optional[str] = None,
+        conversation_history: Optional[str] = None,
     ) -> GenerationResponse:
         """Retrieve relevant context, enforce grounding checks, and generate an answer."""
         provider = self._provider_factory(self._settings, request.provider)
@@ -94,8 +105,13 @@ class GenerationService:
             else self._settings.retrieval_confidence_threshold
         )
 
+        effective_retrieval_query = (
+            retrieval_query.strip()
+            if retrieval_query and retrieval_query.strip()
+            else request.question
+        )
         retrieval_req = RetrievalSearchRequest(
-            query=request.question,
+            query=effective_retrieval_query,
             search_mode=request.search_mode,
             top_k=request.top_k,
             min_score=request.min_score,
@@ -179,7 +195,11 @@ class GenerationService:
                         generation_metadata=default_gen_meta,
                     )
 
-        prompt_bundle = build_rag_prompt(request.question, chunks)
+        prompt_bundle = build_rag_prompt(
+            request.question,
+            chunks,
+            conversation_history=conversation_history,
+        )
         llm_response = await provider.generate(
             LLMGenerationRequest(
                 system_prompt=prompt_bundle.system_prompt,
