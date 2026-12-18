@@ -80,6 +80,18 @@ function upload(endpoint, formData, onProgress) {
 
 export const apiClient = {
   get: (endpoint, options) => request(endpoint, { method: 'GET', ...options }),
+  post: (endpoint, body, options) =>
+    request(endpoint, {
+      method: 'POST',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...options,
+    }),
+  patch: (endpoint, body, options) =>
+    request(endpoint, {
+      method: 'PATCH',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...options,
+    }),
   delete: (endpoint, options) =>
     request(endpoint, { method: 'DELETE', ...options }),
   upload,
