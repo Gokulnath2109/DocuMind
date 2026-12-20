@@ -7,6 +7,7 @@ import { DashboardView } from '../components/DashboardView';
 import { DocumentDetailsModal } from '../components/DocumentDetailsModal';
 import { DocumentList } from '../components/DocumentList';
 import { DocumentUpload } from '../components/DocumentUpload';
+import { EvaluationView } from '../components/EvaluationView';
 import { useAuth } from '../hooks/useAuth';
 import { useBackendHealth } from '../hooks/useBackendHealth';
 import { useConversations } from '../hooks/useConversations';
@@ -99,6 +100,13 @@ function AuthenticatedWorkspace({ user, onLogout }) {
             >
               Documents ({documents.length})
             </button>
+            <button
+              type="button"
+              className={`tab-nav__btn ${activeTab === 'evaluation' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('evaluation')}
+            >
+              Evaluation
+            </button>
           </nav>
           <button
             type="button"
@@ -151,6 +159,8 @@ function AuthenticatedWorkspace({ user, onLogout }) {
             onClearMessages={clearMessages}
           />
         </div>
+      ) : activeTab === 'evaluation' ? (
+        <EvaluationView />
       ) : (
         <>
           <DocumentUpload

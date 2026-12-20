@@ -7,6 +7,7 @@ from app.api.routes import (
     conversations,
     documents,
     embeddings,
+    evaluation,
     generation,
     health,
     retrieval,
@@ -20,3 +21,4 @@ api_router.include_router(embeddings.router)
 api_router.include_router(retrieval.router)
 api_router.include_router(generation.router)
 api_router.include_router(conversations.router)
+api_router.include_router(evaluation.router)

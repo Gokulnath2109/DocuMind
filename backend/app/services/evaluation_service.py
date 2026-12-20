@@ -15,15 +15,19 @@ from app.schemas.retrieval import RetrievalSearchRequest
 from app.services.retrieval_service import RetrievalService
 
 
+def _dedupe_preserve_order(items: Sequence[str]) -> List[str]:
+    return list(dict.fromkeys(items))
+
+
 def precision_at_k(
     retrieved_ids: Sequence[str],
     relevant_ids: Set[str],
     k: int,
 ) -> float:
-    """Fraction of top-K retrieved items that are relevant."""
+    """Fraction of top-K unique retrieved items that are relevant."""
     if k <= 0:
         return 0.0
-    top_k = list(retrieved_ids[:k])
+    top_k = _dedupe_preserve_order(retrieved_ids)[:k]
     if not top_k:
         return 0.0
     hits = sum(1 for cid in top_k if cid in relevant_ids)
@@ -35,10 +39,10 @@ def recall_at_k(
     relevant_ids: Set[str],
     k: int,
 ) -> float:
-    """Fraction of all relevant items retrieved within top-K."""
+    """Fraction of all relevant items retrieved within top-K unique results."""
     if k <= 0 or not relevant_ids:
         return 0.0
-    top_k = list(retrieved_ids[:k])
+    top_k = _dedupe_preserve_order(retrieved_ids)[:k]
     hits = sum(1 for cid in top_k if cid in relevant_ids)
     return hits / len(relevant_ids)
 
@@ -48,7 +52,7 @@ def reciprocal_rank(
     relevant_ids: Set[str],
 ) -> float:
     """1 / rank of the first relevant item (1-based), or 0.0 if none found."""
-    for idx, cid in enumerate(retrieved_ids, start=1):
+    for idx, cid in enumerate(_dedupe_preserve_order(retrieved_ids), start=1):
         if cid in relevant_ids:
             return 1.0 / idx
     return 0.0
@@ -59,11 +63,11 @@ def ndcg_at_k(
     relevance_grades: Dict[str, float],
     k: int,
 ) -> float:
-    """Normalized Discounted Cumulative Gain at K."""
+    """Normalized Discounted Cumulative Gain at K over unique retrieved items."""
     if k <= 0 or not relevance_grades:
         return 0.0
 
-    top_k = list(retrieved_ids[:k])
+    top_k = _dedupe_preserve_order(retrieved_ids)[:k]
     dcg = 0.0
     for idx, cid in enumerate(top_k, start=1):
         rel = relevance_grades.get(cid, 0.0)

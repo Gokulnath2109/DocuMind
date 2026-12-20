@@ -119,6 +119,11 @@ class Settings(BaseSettings):
         return self.resolved_storage_dir / "conversations"
 
     @property
+    def evaluations_dir(self) -> Path:
+        """Directory where RAG evaluation reports are persisted."""
+        return self.resolved_storage_dir / "evaluations"
+
+    @property
     def resolved_qdrant_path(self) -> Path:
         """Resolve qdrant_path against resolved_storage_dir if relative."""
         if self.qdrant_path.is_absolute():
