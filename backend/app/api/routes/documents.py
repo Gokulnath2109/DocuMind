@@ -1,6 +1,7 @@
 """Document upload and management API routes."""
 
 from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -237,6 +238,24 @@ async def get_document(
 ) -> DocumentResponse:
     """Return metadata for a specific document."""
     return service.get_document(document_id)
+
+
+@router.get(
+    "/{document_id}/file",
+    summary="Stream Document File",
+)
+async def get_document_file(
+    document_id: str,
+    service: DocumentService = Depends(get_document_service),
+) -> FileResponse:
+    """Serve the stored document inline for authenticated owners."""
+    file_path, record = service.get_document_file(document_id)
+    return FileResponse(
+        path=str(file_path),
+        media_type=record.mime_type,
+        filename=record.original_filename,
+        content_disposition_type="inline",
+    )
 
 
 @router.delete(

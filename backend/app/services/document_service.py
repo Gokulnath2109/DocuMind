@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import UploadFile, status
 
@@ -100,6 +101,33 @@ class DocumentService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         return DocumentResponse.from_metadata(record)
+
+    def get_document_file(self, document_id: str) -> tuple[Path, DocumentMetadata]:
+        """Resolve and validate the stored file path for an owned document."""
+        normalized_id = _validate_document_id(document_id)
+        record = self._repository.get_by_id(normalized_id)
+        if record is None:
+            raise AppError(
+                code="DOCUMENT_NOT_FOUND",
+                message=f"Document '{normalized_id}' was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        base_dir = self._storage._settings.documents_dir.resolve()
+        resolved_path = Path(record.storage_path).resolve()
+        if not resolved_path.is_relative_to(base_dir):
+            raise AppError(
+                code="INVALID_FILE_PATH",
+                message="Document storage path is outside the allowed directory.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+        if not resolved_path.is_file():
+            raise AppError(
+                code="FILE_NOT_FOUND",
+                message=f"Stored file for document '{normalized_id}' was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        return resolved_path, record
 
     def delete_document(self, document_id: str) -> DocumentDeleteResponse:
         """Delete a document's stored file and metadata."""

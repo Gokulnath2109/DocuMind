@@ -1,4 +1,42 @@
 import { useState } from 'react';
+import { getDocumentFileUrl } from '../services/documentService';
+
+function getCitationPageNumber(meta) {
+  if (!meta) return null;
+  if (meta.page_number != null) return meta.page_number;
+  if (Array.isArray(meta.page_numbers) && meta.page_numbers.length > 0) {
+    return meta.page_numbers[0];
+  }
+  return null;
+}
+
+function renderContentWithClickableCitations(content, sources) {
+  if (!content || !Array.isArray(sources) || sources.length === 0) {
+    return content;
+  }
+  const sourceMap = new Map(sources.map((s) => [Number(s.source_number), s]));
+  const parts = String(content).split(/(\[Source\s+\d+\])/gi);
+  return parts.map((part, idx) => {
+    const match = part.match(/^\[Source\s+(\d+)\]$/i);
+    if (!match) return part;
+    const src = sourceMap.get(Number(match[1]));
+    if (!src) return part;
+    const pageNo = getCitationPageNumber(src.source_metadata);
+    const href = getDocumentFileUrl(src.document_id, pageNo);
+    return (
+      <a
+        key={`cite-${idx}-${match[1]}`}
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="chat-inline-cite"
+        title={pageNo != null ? `Open PDF (Page ${pageNo})` : 'Open source document'}
+      >
+        {part}
+      </a>
+    );
+  });
+}
 
 function formatCitationLocation(meta) {
   if (!meta) return '';
@@ -160,7 +198,11 @@ export function ChatPanel({
                   </div>
                 )}
 
-                <div className="chat-message__content">{msg.content}</div>
+                <div className="chat-message__content">
+                  {isUser
+                    ? msg.content
+                    : renderContentWithClickableCitations(msg.content, msg.sources)}
+                </div>
 
                 {!isUser && msg.sources && msg.sources.length > 0 && (
                   <div className="chat-citations">
@@ -176,25 +218,46 @@ export function ChatPanel({
 
                     {showSources && (
                       <ul className="chat-citations__list">
-                        {msg.sources.map((src) => (
-                          <li key={src.chunk_id} className="chat-citations__item">
-                            <div className="chat-citations__header">
-                              <strong>[Source {src.source_number}]</strong>
-                              <span>
-                                {formatCitationLocation(src.source_metadata)}
-                              </span>
-                              <span>
-                                Score: {src.similarity_score.toFixed(3)}
-                              </span>
-                            </div>
-                            <div className="chat-citations__ids">
-                              Doc: {src.document_id} · Chunk: {src.chunk_id}
-                            </div>
-                            <p className="chat-citations__preview">
-                              {src.content_preview}
-                            </p>
-                          </li>
-                        ))}
+                        {msg.sources.map((src) => {
+                          const pageNo = getCitationPageNumber(src.source_metadata);
+                          const fileUrl = getDocumentFileUrl(src.document_id, pageNo);
+                          return (
+                            <li key={src.chunk_id} className="chat-citations__item">
+                              <div className="chat-citations__header">
+                                <a
+                                  href={fileUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="chat-citations__link"
+                                >
+                                  <strong>[Source {src.source_number}]</strong>
+                                </a>
+                                <span>
+                                  {formatCitationLocation(src.source_metadata)}
+                                </span>
+                                <span>
+                                  Score: {src.similarity_score.toFixed(3)}
+                                </span>
+                                <a
+                                  href={fileUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn btn--ghost btn--xs"
+                                >
+                                  {pageNo != null
+                                    ? `Open PDF (Page ${pageNo})`
+                                    : 'Open Document'}
+                                </a>
+                              </div>
+                              <div className="chat-citations__ids">
+                                Doc: {src.document_id} · Chunk: {src.chunk_id}
+                              </div>
+                              <p className="chat-citations__preview">
+                                {src.content_preview}
+                              </p>
+                            </li>
+                          );
+                        })}
                       </ul>
                     )}
                   </div>
