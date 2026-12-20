@@ -1,10 +1,25 @@
-import { apiClient } from './apiClient';
+import { apiClient, buildApiUrl } from './apiClient.js';
 
-export function uploadDocument(file, onProgress, autoProcess = true) {
+export function uploadDocument(file, onProgress, autoProcess = true, options = {}) {
   const formData = new FormData();
   formData.append('file', file);
   const flag = autoProcess ? 'true' : 'false';
-  return apiClient.upload(`/documents/upload?auto_process=${flag}`, formData, onProgress);
+  const uploadIdParam = options.clientUploadId
+    ? `&client_upload_id=${encodeURIComponent(options.clientUploadId)}`
+    : '';
+  return apiClient.upload(
+    `/documents/upload?auto_process=${flag}${uploadIdParam}`,
+    formData,
+    onProgress,
+    options
+  );
+}
+
+export function cancelDocumentUpload(uploadId) {
+  return apiClient.post(
+    `/documents/upload/${encodeURIComponent(uploadId)}/cancel`,
+    {}
+  );
 }
 
 export function processDocument(documentId) {
@@ -24,8 +39,7 @@ export function deleteDocument(documentId) {
 }
 
 export function getDocumentFileUrl(documentId, pageNumber = null) {
-  const baseUrl = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
-  const base = `${baseUrl}/documents/${encodeURIComponent(documentId)}/file`;
+  const base = buildApiUrl(`/documents/${encodeURIComponent(documentId)}/file`);
   if (pageNumber != null && Number.isFinite(Number(pageNumber))) {
     return `${base}#page=${Number(pageNumber)}`;
   }

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  cancelDocumentUpload,
   deleteDocument,
   getDocumentDetails,
   listDocuments,
@@ -50,11 +51,30 @@ export function useDocuments() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadError, setUploadError] = useState(null);
   const [uploadSuccess, setUploadSuccess] = useState(null);
+  const [uploadCancelledMessage, setUploadCancelledMessage] = useState(null);
 
   const [selectedDocument, setSelectedDocument] = useState(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
   const [processingId, setProcessingId] = useState(null);
+  const uploadAbortRef = useRef(null);
+  const activeUploadIdRef = useRef(null);
+  const cancelPromiseRef = useRef(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const uploadId = activeUploadIdRef.current;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = null;
+      activeUploadIdRef.current = null;
+      if (uploadId) {
+        cancelDocumentUpload(uploadId).catch(() => {});
+      }
+    };
+  }, []);
 
   const fetchDocuments = useCallback(async (signal) => {
     setLoading(true);
@@ -97,6 +117,13 @@ export function useDocuments() {
         const data = await listDocuments(currentController.signal);
         if (!active || !data?.documents) return;
         setDocuments(data.documents);
+        setSelectedDocument((prev) => {
+          if (!prev) return prev;
+          const updated = data.documents.find(
+            (d) => d.document_id === prev.document_id
+          );
+          return updated || prev;
+        });
       } catch (err) {
         if (err.name === 'AbortError' || !active) return;
         if (err.status === 401) {
@@ -119,9 +146,20 @@ export function useDocuments() {
           ?.processing_status || null
       : null;
 
+  const cancelUpload = useCallback(() => {
+    const uploadId = activeUploadIdRef.current;
+    if (uploadId && !cancelPromiseRef.current) {
+      cancelPromiseRef.current = cancelDocumentUpload(uploadId).catch(() => null);
+    }
+    if (uploadAbortRef.current) {
+      uploadAbortRef.current.abort();
+      uploadAbortRef.current = null;
+    }
+  }, []);
+
   const handleUpload = useCallback(
     async (file) => {
-      if (!file) return;
+      if (!file || uploading) return;
       const validationError = validateUploadFile(file);
       if (validationError) {
         setUploadSuccess(null);
@@ -129,13 +167,34 @@ export function useDocuments() {
         return;
       }
 
+      const controller = new AbortController();
+      const clientUploadId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+      uploadAbortRef.current = controller;
+      activeUploadIdRef.current = clientUploadId;
+      cancelPromiseRef.current = null;
+
       setUploading(true);
       setUploadProgress(0);
       setUploadError(null);
       setUploadSuccess(null);
+      setUploadCancelledMessage(null);
 
       try {
-        const result = await uploadDocument(file, setUploadProgress, true);
+        const result = await uploadDocument(
+          file,
+          (pct) => {
+            if (!controller.signal.aborted && isMountedRef.current) {
+              setUploadProgress(pct);
+            }
+          },
+          true,
+          { signal: controller.signal, clientUploadId }
+        );
+        if (!isMountedRef.current) return;
         const uploadedDoc = result.document;
         setDocuments((prev) => [
           uploadedDoc,
@@ -151,13 +210,54 @@ export function useDocuments() {
           );
         }
       } catch (err) {
-        setUploadError(err.message || 'Document upload failed.');
-        await fetchDocuments();
+        if (!isMountedRef.current) return;
+        if (err.name === 'AbortError') {
+          const cancelResult = cancelPromiseRef.current
+            ? await cancelPromiseRef.current
+            : await cancelDocumentUpload(clientUploadId).catch(() => null);
+          if (!isMountedRef.current) return;
+
+          if (cancelResult?.status === 'already_indexed') {
+            setUploadError(null);
+            setUploadCancelledMessage(null);
+            setUploadSuccess(
+              cancelResult.message ||
+                'Document finished indexing before cancellation could take effect.'
+            );
+          } else {
+            setUploadSuccess(null);
+            setUploadError(null);
+            setUploadCancelledMessage('Document upload was cancelled.');
+          }
+
+          listDocuments()
+            .then((data) => {
+              if (isMountedRef.current && data?.documents) {
+                setDocuments(data.documents);
+              }
+            })
+            .catch(() => {});
+        } else {
+          setUploadError(err.message || 'Document upload failed.');
+          if (err.status !== 401) {
+            await fetchDocuments();
+          }
+        }
       } finally {
-        setUploading(false);
+        if (uploadAbortRef.current === controller) {
+          uploadAbortRef.current = null;
+        }
+        if (activeUploadIdRef.current === clientUploadId) {
+          activeUploadIdRef.current = null;
+        }
+        cancelPromiseRef.current = null;
+        if (isMountedRef.current) {
+          setUploading(false);
+          setUploadProgress(0);
+        }
       }
     },
-    [fetchDocuments]
+    [fetchDocuments, uploading]
   );
 
   const handleSelectDocument = useCallback(async (documentId) => {
@@ -232,6 +332,7 @@ export function useDocuments() {
     uploadProgress,
     uploadError,
     uploadSuccess,
+    uploadCancelledMessage,
     selectedDocument,
     detailsLoading,
     deletingId,
@@ -239,6 +340,8 @@ export function useDocuments() {
     activeUploadStage,
     refreshDocuments: () => fetchDocuments(),
     uploadFile: handleUpload,
+    cancelUpload,
+    dismissUploadCancelledMessage: () => setUploadCancelledMessage(null),
     processDocumentItem: handleProcessDocument,
     selectDocument: handleSelectDocument,
     clearSelectedDocument: () => setSelectedDocument(null),

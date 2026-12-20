@@ -2,13 +2,14 @@
 
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional
 
 from fastapi import status
 from qdrant_client.models import PointStruct
 
 from app.core.config import Settings
 from app.core.exceptions import AppError
+from app.services.upload_cancellation import UploadCancelledError, try_mark_completed
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.embedding_repository import EmbeddingRepository
@@ -49,8 +50,14 @@ class VectorIndexService:
         self._embedding_repository = embedding_repository
         self._qdrant_repository = qdrant_repository
 
-    def index_document(self, document_id: str) -> DocumentIndexResponse:
+    def index_document(
+        self,
+        document_id: str,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> DocumentIndexResponse:
         """Upsert a document's persisted embeddings and chunk payloads into Qdrant."""
+        if cancel_check is not None and cancel_check():
+            raise UploadCancelledError()
         normalized_id = _validate_document_id(document_id)
         record = self._document_repository.get_by_id(normalized_id)
         if record is None:
@@ -135,9 +142,22 @@ class VectorIndexService:
                 )
             )
 
+        if cancel_check is not None and cancel_check():
+            raise UploadCancelledError()
+
         indexed_count, stale_removed = self._qdrant_repository.upsert_document_points(
             normalized_id, points
         )
+
+        if (cancel_check is not None and cancel_check()) or not try_mark_completed(
+            normalized_id
+        ):
+            try:
+                self._qdrant_repository.delete_document_points(normalized_id)
+            except Exception:
+                pass
+            raise UploadCancelledError()
+
         self._document_repository.update_status(normalized_id, "indexed")
 
         return DocumentIndexResponse(

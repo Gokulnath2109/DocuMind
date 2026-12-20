@@ -3,7 +3,7 @@
 import logging
 import threading
 import uuid
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional
 
 from fastapi import status
 
@@ -13,6 +13,11 @@ from app.schemas.document import DocumentProcessResponse, DocumentResponse
 from app.services.chunking_service import ChunkingService
 from app.services.embedding_service import EmbeddingService
 from app.services.extraction_service import ExtractionService
+from app.services.upload_cancellation import (
+    UploadCancelledError,
+    begin_processing,
+    finish_processing,
+)
 from app.services.vector_index_service import VectorIndexService
 
 logger = logging.getLogger(__name__)
@@ -83,7 +88,12 @@ class DocumentIngestionService:
         self._embedding_service = embedding_service
         self._vector_index_service = vector_index_service
 
-    def process_document(self, document_id: str) -> DocumentProcessResponse:
+    def process_document(
+        self,
+        document_id: str,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        on_cancel: Optional[Callable[[str], None]] = None,
+    ) -> DocumentProcessResponse:
         """Run remaining ingestion stages for an owned document with concurrency and idempotency guards."""
         normalized_id = _validate_document_id(document_id)
         lock = _get_document_lock(normalized_id)
@@ -94,7 +104,12 @@ class DocumentIngestionService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
+        completed_successfully = False
+        begin_processing(normalized_id)
         try:
+            if cancel_check is not None and cancel_check():
+                raise UploadCancelledError()
+
             record = self._document_repository.get_by_id(normalized_id)
             if record is None:
                 raise AppError(
@@ -122,6 +137,9 @@ class DocumentIngestionService:
             executed: List[str] = []
 
             for stage in stages_to_run:
+                if cancel_check is not None and cancel_check():
+                    raise UploadCancelledError()
+
                 self._document_repository.update_status(
                     normalized_id, _STAGE_ACTIVE_STATUS[stage]
                 )
@@ -131,10 +149,16 @@ class DocumentIngestionService:
                     elif stage == "chunk":
                         self._chunking_service.chunk_document(normalized_id)
                     elif stage == "embed":
-                        self._embedding_service.embed_document(normalized_id)
+                        self._embedding_service.embed_document(
+                            normalized_id, cancel_check=cancel_check
+                        )
                     elif stage == "index":
-                        self._vector_index_service.index_document(normalized_id)
+                        self._vector_index_service.index_document(
+                            normalized_id, cancel_check=cancel_check
+                        )
                     executed.append(stage)
+                except UploadCancelledError:
+                    raise
                 except AppError as exc:
                     self._safe_mark_failed(normalized_id, stage)
                     raise exc
@@ -151,14 +175,23 @@ class DocumentIngestionService:
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     ) from exc
 
+            if cancel_check is not None and cancel_check():
+                raise UploadCancelledError()
+
             updated = self._document_repository.get_by_id(normalized_id)
             assert updated is not None
+            completed_successfully = True
             return DocumentProcessResponse(
                 message="Document processed and indexed successfully.",
                 document=DocumentResponse.from_metadata(updated),
                 stages_executed=executed,
             )
+        except UploadCancelledError:
+            if on_cancel is not None:
+                on_cancel(normalized_id)
+            raise
         finally:
+            finish_processing(normalized_id, completed=completed_successfully)
             lock.release()
 
     def _safe_mark_failed(self, document_id: str, stage: str) -> None:

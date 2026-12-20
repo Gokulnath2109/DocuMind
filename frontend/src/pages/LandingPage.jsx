@@ -22,6 +22,7 @@ function AuthenticatedWorkspace({ user, onLogout }) {
     uploadProgress,
     uploadError,
     uploadSuccess,
+    uploadCancelledMessage,
     selectedDocument,
     detailsLoading,
     deletingId,
@@ -29,6 +30,8 @@ function AuthenticatedWorkspace({ user, onLogout }) {
     activeUploadStage,
     refreshDocuments,
     uploadFile,
+    cancelUpload,
+    dismissUploadCancelledMessage,
     processDocumentItem,
     selectDocument,
     clearSelectedDocument,
@@ -156,7 +159,10 @@ function AuthenticatedWorkspace({ user, onLogout }) {
             processingStage={activeUploadStage}
             uploadError={uploadError}
             uploadSuccess={uploadSuccess}
+            uploadCancelledMessage={uploadCancelledMessage}
             onUpload={uploadFile}
+            onCancelUpload={cancelUpload}
+            onDismissCancelled={dismissUploadCancelledMessage}
           />
 
           <DocumentList

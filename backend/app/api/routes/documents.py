@@ -1,6 +1,8 @@
 """Document upload and management API routes."""
 
-from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
+from typing import Optional
+
+from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -24,6 +26,7 @@ from app.schemas.document import (
     DocumentListResponse,
     DocumentProcessResponse,
     DocumentResponse,
+    DocumentUploadCancelResponse,
     DocumentUploadResponse,
 )
 from app.schemas.embedding import (
@@ -42,9 +45,29 @@ from app.services.document_service import DocumentService
 from app.services.embedding_service import EmbeddingService
 from app.services.extraction_service import ExtractionService
 from app.services.storage_service import LocalStorageService
+from app.services.upload_cancellation import (
+    UploadCancelledError,
+    bind_document,
+    clear_upload,
+    is_document_cancelled,
+    register_upload,
+    request_cancel,
+)
 from app.services.vector_index_service import VectorIndexService
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+
+
+def _safe_cleanup_cancelled_document(
+    document_service: DocumentService,
+    document_id: str,
+) -> None:
+    """Idempotently delete an incomplete document and its artifacts on cancellation."""
+    try:
+        document_service.delete_document(document_id)
+    except AppError as exc:
+        if exc.status_code != status.HTTP_404_NOT_FOUND:
+            raise
 
 
 def get_document_service(
@@ -172,34 +195,100 @@ def get_document_ingestion_service(
     summary="Upload Document",
 )
 async def upload_document(
+    http_request: Request,
     file: UploadFile = File(...),
     auto_process: bool = Query(default=False),
+    client_upload_id: Optional[str] = Query(default=None, max_length=128),
+    current_user: UserModel = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
     ingestion_service: DocumentIngestionService = Depends(
         get_document_ingestion_service
     ),
 ) -> DocumentUploadResponse:
     """Upload a document and optionally run extract -> chunk -> embed -> index."""
+    token = (
+        register_upload(current_user.id, client_upload_id)
+        if client_upload_id
+        else None
+    )
+
+    if token is not None and token.is_cancelled():
+        clear_upload(current_user.id, client_upload_id)
+        raise UploadCancelledError()
+
     upload_result = await service.upload_document(file)
+    doc_id = upload_result.document.document_id
+
+    if client_upload_id and token is not None:
+        token = bind_document(current_user.id, client_upload_id, doc_id)
+        if token.is_cancelled() or await http_request.is_disconnected():
+            _safe_cleanup_cancelled_document(service, doc_id)
+            clear_upload(current_user.id, client_upload_id)
+            raise UploadCancelledError()
+    elif await http_request.is_disconnected():
+        _safe_cleanup_cancelled_document(service, doc_id)
+        raise UploadCancelledError()
+
     if not auto_process:
+        if client_upload_id:
+            clear_upload(current_user.id, client_upload_id)
         return upload_result
 
     try:
         process_result = await run_in_threadpool(
             ingestion_service.process_document,
-            upload_result.document.document_id,
+            doc_id,
+            lambda: is_document_cancelled(doc_id),
+            lambda did: _safe_cleanup_cancelled_document(service, did),
         )
         return DocumentUploadResponse(
             message="Document uploaded, processed, and indexed successfully.",
             document=process_result.document,
         )
+    except UploadCancelledError:
+        _safe_cleanup_cancelled_document(service, doc_id)
+        raise
     except AppError as exc:
-        updated_doc = service.get_document(upload_result.document.document_id)
+        updated_doc = service.get_document(doc_id)
         return DocumentUploadResponse(
             message=f"Document uploaded, but processing failed: {exc.message}",
             document=updated_doc,
             processing_error=exc.message,
         )
+
+
+@router.post(
+    "/upload/{upload_id}/cancel",
+    response_model=DocumentUploadCancelResponse,
+    summary="Cancel Active Document Upload",
+)
+async def cancel_document_upload(
+    upload_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+) -> DocumentUploadCancelResponse:
+    """Cancel an active upload owned by the current user and clean up partial artifacts."""
+    result = await run_in_threadpool(request_cancel, current_user.id, upload_id)
+    doc_id = result.get("document_id")
+
+    if result["cancelled"] and doc_id:
+        _safe_cleanup_cancelled_document(service, doc_id)
+
+    if result["status"] in {"cancelled", "already_indexed"}:
+        clear_upload(current_user.id, upload_id)
+
+    messages = {
+        "cancelled_before_persistence": "Upload cancelled before persistence.",
+        "cancelled": "Document upload and processing were cancelled.",
+        "cancelling": "Cancellation requested; stopping active processing.",
+        "already_indexed": "Document finished indexing before cancellation could take effect.",
+    }
+    return DocumentUploadCancelResponse(
+        status=result["status"],
+        cancelled=result["cancelled"],
+        message=messages.get(result["status"], "Cancellation processed."),
+        document_id=doc_id,
+    )
 
 
 @router.post(

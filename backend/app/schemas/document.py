@@ -76,3 +76,12 @@ class DocumentDeleteResponse(BaseModel):
 
     message: str
     document_id: str
+
+
+class DocumentUploadCancelResponse(BaseModel):
+    """Structured response returned when cancelling an active document upload."""
+
+    status: str
+    cancelled: bool
+    message: str
+    document_id: Optional[str] = None

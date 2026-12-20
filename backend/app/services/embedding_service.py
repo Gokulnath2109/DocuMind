@@ -4,12 +4,13 @@ import math
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import status
 
 from app.core.config import Settings
 from app.core.exceptions import AppError
+from app.services.upload_cancellation import UploadCancelledError
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.embedding_repository import EmbeddingRepository
@@ -159,8 +160,14 @@ class EmbeddingService:
 
         return [self._validate_vector(vec) for vec in raw_vectors]
 
-    def embed_document(self, document_id: str) -> EmbedDocumentResponse:
+    def embed_document(
+        self,
+        document_id: str,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> EmbedDocumentResponse:
         """Generate and atomically persist embeddings for all chunks of a document."""
+        if cancel_check is not None and cancel_check():
+            raise UploadCancelledError()
         normalized_id = _validate_uuid(document_id, "INVALID_DOCUMENT_ID", "document ID")
 
         record = self._document_repository.get_by_id(normalized_id)
@@ -199,6 +206,8 @@ class EmbeddingService:
         # never persist partial results on failure.
         with _EMBEDDING_INFERENCE_LOCK:
             for start in range(0, len(chunks), batch_size):
+                if cancel_check is not None and cancel_check():
+                    raise UploadCancelledError()
                 batch_chunks = chunks[start : start + batch_size]
                 batch_texts = [c.content for c in batch_chunks]
                 vectors = self._encode_texts(model, batch_texts)

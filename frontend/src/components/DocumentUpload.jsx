@@ -15,7 +15,10 @@ export function DocumentUpload({
   processingStage,
   uploadError,
   uploadSuccess,
+  uploadCancelledMessage,
   onUpload,
+  onCancelUpload,
+  onDismissCancelled,
 }) {
   const fileInputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -102,8 +105,42 @@ export function DocumentUpload({
             <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
           </div>
         )}
+
+        {uploading && onCancelUpload && (
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            onClick={onCancelUpload}
+            style={{ marginTop: '0.75rem' }}
+          >
+            Cancel Upload
+          </button>
+        )}
       </div>
 
+      {uploadCancelledMessage && (
+        <div
+          className="feedback feedback--error"
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '0.75rem',
+          }}
+        >
+          <span>{uploadCancelledMessage}</span>
+          {onDismissCancelled && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={onDismissCancelled}
+            >
+              Confirm
+            </button>
+          )}
+        </div>
+      )}
       {uploadSuccess && (
         <p className="feedback feedback--success" role="status">
           {uploadSuccess}
