@@ -1,6 +1,7 @@
 """Google Gemini Flash API provider implementation using async HTTP."""
 
-from typing import Any, Dict, Optional
+import json
+from typing import Any, AsyncIterator, Dict, Optional
 
 import httpx
 from fastapi import status
@@ -10,6 +11,7 @@ from app.llm.base import (
     BaseLLMProvider,
     LLMGenerationRequest,
     LLMGenerationResponse,
+    LLMStreamChunk,
 )
 
 
@@ -84,6 +86,149 @@ class GeminiLLMProvider(BaseLLMProvider):
             timeout_seconds=request.timeout_seconds,
         )
         return self._parse_response(response)
+
+    async def generate_stream(
+        self, request: LLMGenerationRequest
+    ) -> AsyncIterator[LLMStreamChunk]:
+        """Stream incremental text chunks from Gemini streamGenerateContent?alt=sse."""
+        self.validate_config()
+        url = f"{self._base_url}/models/{self._model}:streamGenerateContent?alt=sse"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self._api_key,
+        }
+        payload: Dict[str, Any] = {
+            "system_instruction": {
+                "parts": [{"text": request.system_prompt}],
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": request.user_prompt}],
+                }
+            ],
+            "generationConfig": {
+                "temperature": request.temperature,
+                "maxOutputTokens": request.max_output_tokens,
+            },
+        }
+
+        async def _iter_response(response: httpx.Response) -> AsyncIterator[LLMStreamChunk]:
+            if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                raise AppError(
+                    code="LLM_RATE_LIMIT",
+                    message="Gemini API rate limit exceeded. Please retry later.",
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+            if response.status_code in {
+                status.HTTP_401_UNAUTHORIZED,
+                status.HTTP_403_FORBIDDEN,
+            }:
+                raise AppError(
+                    code="LLM_AUTH_ERROR",
+                    message="Gemini API authentication or permission failed.",
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                )
+            if response.status_code >= 400:
+                raise AppError(
+                    code="LLM_PROVIDER_ERROR",
+                    message=f"Gemini API returned error status {response.status_code}.",
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                )
+
+            emitted_any = False
+            last_finish_reason: Optional[str] = None
+            last_usage: Optional[Dict[str, Any]] = None
+
+            async for line in response.aiter_lines():
+                stripped = line.strip()
+                if not stripped or not stripped.startswith("data:"):
+                    continue
+                raw_json = stripped[5:].strip()
+                if not raw_json or raw_json == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(raw_json)
+                except ValueError as exc:
+                    raise AppError(
+                        code="LLM_RESPONSE_ERROR",
+                        message="Gemini stream returned invalid JSON.",
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                    ) from exc
+
+                if isinstance(data.get("usageMetadata"), dict):
+                    last_usage = data["usageMetadata"]
+
+                candidates = data.get("candidates")
+                if not isinstance(candidates, list) or not candidates:
+                    continue
+                first = candidates[0] if isinstance(candidates[0], dict) else {}
+                if first.get("finishReason"):
+                    last_finish_reason = str(first["finishReason"])
+                content = first.get("content")
+                parts = content.get("parts", []) if isinstance(content, dict) else []
+                chunk_text = "".join(
+                    p.get("text", "")
+                    for p in parts
+                    if isinstance(p, dict) and isinstance(p.get("text"), str)
+                )
+                if chunk_text:
+                    emitted_any = True
+                    yield LLMStreamChunk(
+                        text=chunk_text,
+                        done=False,
+                        finish_reason=last_finish_reason,
+                        usage=last_usage,
+                    )
+
+            if not emitted_any:
+                raise AppError(
+                    code="LLM_RESPONSE_ERROR",
+                    message="Gemini stream returned an empty text response.",
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                )
+            yield LLMStreamChunk(
+                text="",
+                done=True,
+                finish_reason=last_finish_reason,
+                usage=last_usage,
+            )
+
+        try:
+            if self._http_client is not None:
+                async with self._http_client.stream(
+                    "POST",
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=request.timeout_seconds,
+                ) as response:
+                    async for item in _iter_response(response):
+                        yield item
+            else:
+                async with httpx.AsyncClient(timeout=request.timeout_seconds) as client:
+                    async with client.stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        json=payload,
+                    ) as response:
+                        async for item in _iter_response(response):
+                            yield item
+        except AppError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise AppError(
+                code="LLM_TIMEOUT",
+                message="Gemini API stream timed out.",
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AppError(
+                code="LLM_CONNECTION_ERROR",
+                message="Failed to connect to the Gemini API stream.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
 
     async def _send_request(
         self,

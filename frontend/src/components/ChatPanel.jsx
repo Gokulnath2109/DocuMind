@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getDocumentFileUrl } from '../services/documentService';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 function getCitationPageNumber(meta) {
   if (!meta) return null;
@@ -8,34 +9,6 @@ function getCitationPageNumber(meta) {
     return meta.page_numbers[0];
   }
   return null;
-}
-
-function renderContentWithClickableCitations(content, sources) {
-  if (!content || !Array.isArray(sources) || sources.length === 0) {
-    return content;
-  }
-  const sourceMap = new Map(sources.map((s) => [Number(s.source_number), s]));
-  const parts = String(content).split(/(\[Source\s+\d+\])/gi);
-  return parts.map((part, idx) => {
-    const match = part.match(/^\[Source\s+(\d+)\]$/i);
-    if (!match) return part;
-    const src = sourceMap.get(Number(match[1]));
-    if (!src) return part;
-    const pageNo = getCitationPageNumber(src.source_metadata);
-    const href = getDocumentFileUrl(src.document_id, pageNo);
-    return (
-      <a
-        key={`cite-${idx}-${match[1]}`}
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="chat-inline-cite"
-        title={pageNo != null ? `Open PDF (Page ${pageNo})` : 'Open source document'}
-      >
-        {part}
-      </a>
-    );
-  });
 }
 
 function formatCitationLocation(meta) {
@@ -58,33 +31,109 @@ function formatCitationLocation(meta) {
 export function ChatPanel({
   conversation,
   messages,
+  draft = '',
+  onDraftChange,
   detailLoading,
   sending,
   error,
   onSendMessage,
+  onStopGeneration,
   onClearMessages,
 }) {
-  const [question, setQuestion] = useState('');
   const [searchMode, setSearchMode] = useState('hybrid');
   const [provider, setProvider] = useState('');
   const [rerank, setRerank] = useState(true);
   const [expandedSources, setExpandedSources] = useState({});
+  const [citationNotice, setCitationNotice] = useState(null);
+  const messagesEndRef = useRef(null);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages]);
 
   const toggleSources = (messageId) => {
     setExpandedSources((prev) => ({ ...prev, [messageId]: !prev[messageId] }));
   };
 
-  const handleSubmit = async (event) => {
-    event.preventDefault();
-    if (!question.trim() || sending) return;
-    const ok = await onSendMessage(question, {
+  const submitQuestion = async () => {
+    if (!draft.trim() || sending) return;
+    await onSendMessage(draft, {
       search_mode: searchMode,
       provider: provider || null,
       rerank,
       select_context: true,
     });
-    if (ok) {
-      setQuestion('');
+  };
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    await submitQuestion();
+  };
+
+  const handleKeyDown = (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      submitQuestion();
+    }
+  };
+
+  const handleOpenCitation = async (src) => {
+    setCitationNotice(null);
+    const docType = src?.source_metadata?.type?.toLowerCase();
+    const pageNo = getCitationPageNumber(src.source_metadata);
+    const fileUrl = getDocumentFileUrl(src.document_id, pageNo);
+
+    if (docType && docType !== 'pdf') {
+      setCitationNotice({
+        type: 'info',
+        message: `Source ${src.source_number} is a ${docType.toUpperCase()} document (page-level PDF preview is only available for PDFs).`,
+        fallbackUrl: fileUrl,
+      });
+      return;
+    }
+
+    try {
+      const resp = await fetch(fileUrl.split('#')[0], {
+        method: 'GET',
+        credentials: 'include',
+      });
+      if (resp.status === 401) {
+        window.dispatchEvent(new CustomEvent('documind:unauthorized'));
+        setCitationNotice({
+          type: 'error',
+          message: 'Your session has expired. Please log in again to open this PDF.',
+        });
+        return;
+      }
+      if (resp.status === 404) {
+        setCitationNotice({
+          type: 'error',
+          message:
+            'The cited PDF is no longer available (it may have been deleted).',
+        });
+        return;
+      }
+      if (!resp.ok) {
+        setCitationNotice({
+          type: 'error',
+          message: `Unable to load cited PDF (status ${resp.status}).`,
+        });
+        return;
+      }
+
+      const opened = window.open(fileUrl, '_blank', 'noopener,noreferrer');
+      if (!opened) {
+        setCitationNotice({
+          type: 'info',
+          message: 'Popup blocked by browser. Use the direct link to open the PDF.',
+          fallbackUrl: fileUrl,
+        });
+      }
+    } catch {
+      setCitationNotice({
+        type: 'error',
+        message: 'Network error while verifying the cited PDF file.',
+      });
     }
   };
 
@@ -148,7 +197,34 @@ export function ChatPanel({
         </div>
       </div>
 
-      {error && <div className="chat-error">{error}</div>}
+      {error && (
+        <div className="chat-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      {citationNotice && (
+        <div
+          className={
+            citationNotice.type === 'error'
+              ? 'chat-error'
+              : 'chat-warning chat-warning--partial'
+          }
+          role="status"
+        >
+          <span>{citationNotice.message}</span>{' '}
+          {citationNotice.fallbackUrl && (
+            <a
+              href={citationNotice.fallbackUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="chat-citations__link"
+            >
+              Open Document
+            </a>
+          )}
+        </div>
+      )}
 
       <div className="chat-messages">
         {detailLoading ? (
@@ -157,15 +233,17 @@ export function ChatPanel({
           <div className="chat-empty">
             <p className="chat-empty__title">Start a document-grounded conversation</p>
             <p className="chat-empty__hint">
-              Ask a question below. Follow-up questions automatically resolve
-              references from previous turns and retrieve fresh document
-              evidence.
+              Ask a question below. Press Enter to send or Shift+Enter for a new
+              line.
             </p>
           </div>
         ) : (
           messages.map((msg) => {
             const isUser = msg.role === 'user';
             const showSources = Boolean(expandedSources[msg.message_id]);
+            const sufficiency =
+              msg.context_sufficiency ||
+              (msg.insufficient_context ? 'insufficient' : 'sufficient');
 
             return (
               <div
@@ -184,6 +262,14 @@ export function ChatPanel({
                       {msg.model ? ` · ${msg.model}` : ''}
                     </span>
                   )}
+                  {!isUser && msg.isStreaming && (
+                    <span className="chat-badge chat-badge--info">
+                      Streaming...
+                    </span>
+                  )}
+                  {!isUser && msg.isStopped && (
+                    <span className="chat-badge">Stopped</span>
+                  )}
                   {isUser && msg.rewritten_query && (
                     <span className="chat-badge chat-badge--info">
                       Rewritten query: {msg.rewritten_query}
@@ -191,17 +277,34 @@ export function ChatPanel({
                   )}
                 </div>
 
-                {!isUser && msg.insufficient_context && (
+                {!isUser && !msg.isStreaming && sufficiency === 'insufficient' && (
                   <div className="chat-warning">
                     Insufficient context in retrieved documents
                     {msg.warnings?.length ? `: ${msg.warnings[0]}` : '.'}
                   </div>
                 )}
 
+                {!isUser && !msg.isStreaming && sufficiency === 'partial' && (
+                  <div className="chat-warning chat-warning--partial">
+                    Partial context: Answer is limited to facts found in your
+                    documents; missing details were not inferred.
+                  </div>
+                )}
+
                 <div className="chat-message__content">
-                  {isUser
-                    ? msg.content
-                    : renderContentWithClickableCitations(msg.content, msg.sources)}
+                  {isUser ? (
+                    msg.content
+                  ) : msg.content ? (
+                    <MarkdownRenderer
+                      content={msg.content}
+                      sources={msg.sources}
+                      onOpenCitation={handleOpenCitation}
+                    />
+                  ) : (
+                    <span className="chat-streaming-cursor">
+                      Retrieving context and generating answer...
+                    </span>
+                  )}
                 </div>
 
                 {!isUser && msg.sources && msg.sources.length > 0 && (
@@ -220,34 +323,34 @@ export function ChatPanel({
                       <ul className="chat-citations__list">
                         {msg.sources.map((src) => {
                           const pageNo = getCitationPageNumber(src.source_metadata);
-                          const fileUrl = getDocumentFileUrl(src.document_id, pageNo);
+                          const isPdf =
+                            !src.source_metadata?.type ||
+                            src.source_metadata.type.toLowerCase() === 'pdf';
                           return (
                             <li key={src.chunk_id} className="chat-citations__item">
                               <div className="chat-citations__header">
-                                <a
-                                  href={fileUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="chat-citations__link"
+                                <button
+                                  type="button"
+                                  className="chat-citations__link chat-inline-cite--btn"
+                                  onClick={() => handleOpenCitation(src)}
                                 >
                                   <strong>[Source {src.source_number}]</strong>
-                                </a>
+                                </button>
                                 <span>
                                   {formatCitationLocation(src.source_metadata)}
                                 </span>
                                 <span>
                                   Score: {src.similarity_score.toFixed(3)}
                                 </span>
-                                <a
-                                  href={fileUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
+                                <button
+                                  type="button"
                                   className="btn btn--ghost btn--xs"
+                                  onClick={() => handleOpenCitation(src)}
                                 >
-                                  {pageNo != null
+                                  {isPdf && pageNo != null
                                     ? `Open PDF (Page ${pageNo})`
                                     : 'Open Document'}
-                                </a>
+                                </button>
                               </div>
                               <div className="chat-citations__ids">
                                 Doc: {src.document_id} · Chunk: {src.chunk_id}
@@ -266,30 +369,36 @@ export function ChatPanel({
             );
           })
         )}
-
-        {sending && (
-          <div className="chat-message chat-message--assistant chat-message--loading">
-            Retrieving relevant chunks and generating answer...
-          </div>
-        )}
+        <div ref={messagesEndRef} />
       </div>
 
       <form className="chat-input-form" onSubmit={handleSubmit}>
-        <input
-          type="text"
-          className="chat-input"
-          placeholder="Ask a question or follow-up about your documents..."
-          value={question}
-          onChange={(e) => setQuestion(e.target.value)}
+        <textarea
+          rows={2}
+          className="chat-input chat-textarea"
+          placeholder="Ask a question (Enter to send, Shift+Enter for newline)..."
+          value={draft}
+          onChange={(e) => onDraftChange?.(e.target.value)}
+          onKeyDown={handleKeyDown}
           disabled={sending}
         />
-        <button
-          type="submit"
-          className="btn btn--primary"
-          disabled={sending || !question.trim()}
-        >
-          {sending ? 'Sending...' : 'Send'}
-        </button>
+        {sending ? (
+          <button
+            type="button"
+            className="btn-danger"
+            onClick={onStopGeneration}
+          >
+            Stop
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="btn btn--primary"
+            disabled={!draft.trim()}
+          >
+            Send
+          </button>
+        )}
       </form>
     </section>
   );

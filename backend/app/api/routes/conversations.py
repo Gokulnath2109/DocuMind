@@ -2,7 +2,8 @@
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
@@ -131,6 +132,34 @@ async def send_message(
     """Resolve follow-up query, retrieve document context, generate answer, and persist turn."""
     return await service.send_message(
         conversation_id, payload, owner_id=current_user.id
+    )
+
+
+@router.post(
+    "/{conversation_id}/messages/stream",
+    summary="Stream Conversational Question (SSE)",
+)
+async def stream_message(
+    conversation_id: str,
+    payload: ConversationMessageRequest,
+    http_request: Request,
+    current_user: UserModel = Depends(get_current_user),
+    service: ConversationService = Depends(get_conversation_service),
+) -> StreamingResponse:
+    """Stream retrieval metadata, incremental LLM chunks, and persisted turn over SSE."""
+    service.ensure_conversation_access(conversation_id)
+    return StreamingResponse(
+        service.stream_message(
+            conversation_id,
+            payload,
+            owner_id=current_user.id,
+            is_disconnected=http_request.is_disconnected,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

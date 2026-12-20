@@ -2,9 +2,17 @@ import { useRef, useState } from 'react';
 
 const ACCEPTED_EXTENSIONS = '.pdf,.docx,.pptx,.txt,.csv,.xlsx,.xls';
 
+const STAGE_LABELS = {
+  extracting: 'Extracting document text...',
+  chunking: 'Cleaning and chunking text...',
+  embedding: 'Generating BGE embeddings...',
+  indexing: 'Indexing vectors in Qdrant...',
+};
+
 export function DocumentUpload({
   uploading,
   uploadProgress,
+  processingStage,
   uploadError,
   uploadSuccess,
   onUpload,
@@ -67,7 +75,10 @@ export function DocumentUpload({
 
         <p className="dropzone__text">
           {uploading
-            ? `Uploading document... ${uploadProgress}%`
+            ? uploadProgress >= 100
+              ? STAGE_LABELS[processingStage] ||
+                'Upload complete. Processing document on server...'
+              : `Uploading document... ${uploadProgress}%`
             : 'Drag and drop a document here, or select a file from your computer.'}
         </p>
 
@@ -77,10 +88,16 @@ export function DocumentUpload({
           onClick={() => fileInputRef.current?.click()}
           disabled={uploading}
         >
-          {uploading ? 'Uploading...' : 'Select File'}
+          {uploading
+            ? uploadProgress >= 100
+              ? processingStage
+                ? `${processingStage}...`
+                : 'Processing...'
+              : `Uploading (${uploadProgress}%)`
+            : 'Select File'}
         </button>
 
-        {uploading && (
+        {uploading && uploadProgress < 100 && (
           <div className="progress-track" role="progressbar" aria-valuenow={uploadProgress} aria-valuemin={0} aria-valuemax={100}>
             <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
           </div>

@@ -2,7 +2,7 @@
 
 A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
 
-> **Current Status:** Modules 1–8 (Setup, Upload, Parsing, Chunking, Embeddings, Qdrant, Semantic Retrieval, and Retrieval Optimization) are complete.
+> **Current Status:** Modules 1–11 (Setup, Upload, Parsing, Chunking, Embeddings, Qdrant, Semantic Retrieval, Retrieval Optimization, LLM Integration, Conversational RAG, and PostgreSQL & Authentication) are complete.
 
 ---
 
@@ -183,8 +183,28 @@ npm run dev
 
 ---
 
+## PostgreSQL & Authentication (Module 11)
+
+- **Relational Database:** SQLAlchemy 2.0 ORM (`users`, `documents`, `conversations`, `messages`) with PostgreSQL (`postgresql+psycopg://...`) configured via `DATABASE_URL` in `backend/.env`.
+- **Migrations (Alembic):**
+  ```powershell
+  cd backend
+  .\.venv\Scripts\alembic.exe upgrade head
+  # Rollback:
+  .\.venv\Scripts\alembic.exe downgrade base
+  ```
+- **Authentication & Security:**
+  - `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`
+  - Password hashing with **Argon2id** (`argon2-cffi`).
+  - **JWT (`HS256`)** delivered via `HttpOnly` cookie (`documind_access_token`) + double-submit `X-CSRF-Token` header (`documind_csrf_token`) for cookie-based mutations, plus `Authorization: Bearer <token>` support for API/Swagger clients.
+- **Multi-User Isolation:**
+  - All documents, conversations, and messages are scoped by `owner_id` in SQLAlchemy repositories.
+  - Qdrant points include `owner_id` in their payload and enforce `owner_id` filtering across semantic, keyword, and hybrid search.
+
+---
+
 ## Known Limitations
 
 - **Image-only / scanned PDFs:** OCR is outside Module 3 scope; PDFs with no extractable text return `422 Unprocessable Entity` (`NO_EXTRACTABLE_TEXT`).
 - **Encrypted PDFs:** Password-protected PDFs are rejected (`422`, `ENCRYPTED_PDF`).
-- **Local JSON persistence:** Metadata and extraction results are stored as local JSON files until PostgreSQL is introduced in a future module.
+- **Chunk / Extraction / Embedding payloads:** Large extraction, chunk, and embedding JSON artifacts remain stored under `storage/` while relational metadata, ownership, conversations, and messages are persisted in PostgreSQL.

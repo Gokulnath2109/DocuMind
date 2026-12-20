@@ -84,6 +84,7 @@ class GenerationMetadataSummary(BaseModel):
     max_output_tokens: int
     finish_reason: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None
+    context_sufficiency: Optional[Literal["sufficient", "partial", "insufficient"]] = None
 
 
 class GenerationResponse(BaseModel):

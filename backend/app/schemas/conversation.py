@@ -26,6 +26,7 @@ class ChatMessage(BaseModel):
     rewritten_query: Optional[str] = None
     sources: List[SourceCitation] = Field(default_factory=list)
     insufficient_context: Optional[bool] = None
+    context_sufficiency: Optional[Literal["sufficient", "partial", "insufficient"]] = None
     warnings: List[str] = Field(default_factory=list)
     provider: Optional[str] = None
     model: Optional[str] = None

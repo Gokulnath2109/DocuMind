@@ -1,8 +1,9 @@
 """Conversational RAG orchestration and conversation management service."""
 
+import json
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from fastapi import status
 
@@ -139,7 +140,13 @@ class ConversationService:
     def delete_conversation(self, conversation_id: str) -> None:
         convo = self._require_conversation(conversation_id)
         self._messages.delete_messages_file(convo.conversation_id)
-        self._conversations.delete(convo.conversation_id)
+        deleted = self._conversations.delete(convo.conversation_id)
+        if not deleted:
+            raise AppError(
+                code="CONVERSATION_NOT_FOUND",
+                message=f"Conversation '{convo.conversation_id}' was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
 
     def clear_messages(self, conversation_id: str) -> ConversationMetadata:
         convo = self._require_conversation(conversation_id)
@@ -257,6 +264,7 @@ class ConversationService:
             ),
             sources=gen_resp.sources,
             insufficient_context=gen_resp.insufficient_context,
+            context_sufficiency=gen_resp.context_sufficiency,
             warnings=gen_resp.warnings,
             provider=gen_resp.generation_metadata.provider,
             model=gen_resp.generation_metadata.model,
@@ -306,3 +314,184 @@ class ConversationService:
             ),
             query_was_rewritten=resolution.was_rewritten,
         )
+
+    def ensure_conversation_access(self, conversation_id: str) -> ConversationMetadata:
+        """Verify conversation exists and belongs to the current owner before streaming."""
+        return self._require_conversation(conversation_id)
+
+    async def stream_message(
+        self,
+        conversation_id: str,
+        request: ConversationMessageRequest,
+        owner_id: Optional[str] = None,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> AsyncIterator[str]:
+        """Stream an assistant response via SSE and persist only on full completion."""
+        def _sse(event: str, payload: Any) -> str:
+            return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+        convo = self._require_conversation(conversation_id)
+        if is_disconnected is not None and await is_disconnected():
+            return
+        yield _sse("status", {"conversation_id": convo.conversation_id, "stage": "retrieving"})
+        existing_messages = self._messages.list_messages(convo.conversation_id)
+
+        window_size = (
+            request.history_window
+            if request.history_window is not None
+            else self._settings.conversation_history_window
+        )
+        selected_history = self._context_manager.select_history(
+            existing_messages,
+            max_messages=window_size,
+            max_tokens=self._settings.max_history_tokens,
+            max_chars=self._settings.max_history_chars,
+        )
+        formatted_history = self._context_manager.format_history_for_prompt(
+            selected_history
+        )
+
+        resolution = await self._followup_resolver.resolve(
+            question=request.question,
+            history=selected_history,
+            provider_name=request.provider,
+            enable_rewrite=request.enable_followup_rewrite,
+            timeout_seconds=request.timeout_seconds,
+        )
+
+        gen_req = GenerationRequest(
+            question=request.question,
+            search_mode=request.search_mode,
+            top_k=request.top_k,
+            min_score=request.min_score,
+            filters=request.filters,
+            deduplicate=request.deduplicate,
+            rerank=request.rerank,
+            select_context=request.select_context,
+            max_context_tokens=request.max_context_tokens,
+            max_context_chars=request.max_context_chars,
+            preserve_document_order=request.preserve_document_order,
+            provider=request.provider,
+            temperature=request.temperature,
+            max_output_tokens=request.max_output_tokens,
+            timeout_seconds=request.timeout_seconds,
+            confidence_threshold=request.confidence_threshold,
+        )
+
+        try:
+            async for item in self._generation.generate_answer_stream(
+                gen_req,
+                retrieval_query=resolution.resolved_query,
+                conversation_history=formatted_history or None,
+                owner_id=owner_id,
+            ):
+                if is_disconnected is not None and await is_disconnected():
+                    return
+
+                item_type = item["type"]
+                if item_type == "metadata":
+                    yield _sse(
+                        "start",
+                        {
+                            "conversation_id": convo.conversation_id,
+                            "rewritten_query": (
+                                resolution.resolved_query
+                                if resolution.was_rewritten
+                                else None
+                            ),
+                            "query_was_rewritten": resolution.was_rewritten,
+                            "sources": [
+                                s.model_dump(mode="json") for s in item["sources"]
+                            ],
+                            "retrieval_metadata": item[
+                                "retrieval_metadata"
+                            ].model_dump(mode="json"),
+                            "provider": item["provider"],
+                            "model": item["model"],
+                        },
+                    )
+                elif item_type == "chunk":
+                    yield _sse("chunk", {"delta": item["delta"]})
+                elif item_type == "complete":
+                    if is_disconnected is not None and await is_disconnected():
+                        return
+                    gen_resp = item["response"]
+                    user_ts = datetime.now(timezone.utc)
+                    assistant_ts = datetime.now(timezone.utc)
+                    if assistant_ts <= user_ts:
+                        assistant_ts = datetime.fromtimestamp(
+                            user_ts.timestamp() + 0.000001, tz=timezone.utc
+                        )
+
+                    user_msg = ChatMessage(
+                        message_id=str(uuid.uuid4()),
+                        conversation_id=convo.conversation_id,
+                        role="user",
+                        content=request.question,
+                        created_at=user_ts,
+                        rewritten_query=(
+                            resolution.resolved_query
+                            if resolution.was_rewritten
+                            else None
+                        ),
+                    )
+                    assistant_msg = ChatMessage(
+                        message_id=str(uuid.uuid4()),
+                        conversation_id=convo.conversation_id,
+                        role="assistant",
+                        content=gen_resp.answer,
+                        created_at=assistant_ts,
+                        rewritten_query=(
+                            resolution.resolved_query
+                            if resolution.was_rewritten
+                            else None
+                        ),
+                        sources=gen_resp.sources,
+                        insufficient_context=gen_resp.insufficient_context,
+                        context_sufficiency=gen_resp.context_sufficiency,
+                        warnings=gen_resp.warnings,
+                        provider=gen_resp.generation_metadata.provider,
+                        model=gen_resp.generation_metadata.model,
+                        retrieval_metadata=gen_resp.retrieval_metadata,
+                        generation_metadata=gen_resp.generation_metadata,
+                    )
+
+                    all_messages = self._messages.append_messages(
+                        convo.conversation_id, [user_msg, assistant_msg]
+                    )
+                    new_title = convo.title
+                    if convo.message_count == 0 and convo.title == "New Conversation":
+                        new_title = _derive_title_from_question(request.question)
+                    updated_convo = convo.model_copy(
+                        update={
+                            "title": new_title,
+                            "updated_at": assistant_ts,
+                            "message_count": len(all_messages),
+                            "last_message_preview": _build_preview(gen_resp.answer),
+                        }
+                    )
+                    saved_convo = (
+                        self._conversations.update(updated_convo) or updated_convo
+                    )
+                    turn = ConversationTurnResponse(
+                        conversation=saved_convo,
+                        user_message=user_msg,
+                        assistant_message=assistant_msg,
+                        rewritten_query=(
+                            resolution.resolved_query
+                            if resolution.was_rewritten
+                            else None
+                        ),
+                        query_was_rewritten=resolution.was_rewritten,
+                    )
+                    yield _sse("complete", turn.model_dump(mode="json"))
+        except AppError as exc:
+            yield _sse("error", {"code": exc.code, "message": exc.message})
+        except Exception:
+            yield _sse(
+                "error",
+                {
+                    "code": "STREAM_GENERATION_ERROR",
+                    "message": "An unexpected error occurred while streaming the response.",
+                },
+            )

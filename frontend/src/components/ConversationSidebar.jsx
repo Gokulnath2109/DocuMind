@@ -4,6 +4,7 @@ export function ConversationSidebar({
   conversations,
   activeConversationId,
   loading,
+  deletingId,
   onSelect,
   onCreate,
   onRename,
@@ -61,12 +62,15 @@ export function ConversationSidebar({
           {conversations.map((convo) => {
             const isActive = convo.conversation_id === activeConversationId;
             const isEditing = editingId === convo.conversation_id;
+            const isDeleting = deletingId === convo.conversation_id;
 
             return (
               <li
                 key={convo.conversation_id}
                 className={`chat-sidebar__item ${isActive ? 'is-active' : ''}`}
-                onClick={() => onSelect(convo.conversation_id)}
+                onClick={() => {
+                  if (!isDeleting) onSelect(convo.conversation_id);
+                }}
               >
                 {isEditing ? (
                   <form
@@ -122,8 +126,9 @@ export function ConversationSidebar({
                         type="button"
                         className="btn btn--danger btn--xs"
                         onClick={(e) => handleDelete(e, convo.conversation_id)}
+                        disabled={isDeleting}
                       >
-                        Delete
+                        {isDeleting ? 'Deleting...' : 'Delete'}
                       </button>
                     </div>
                   </>

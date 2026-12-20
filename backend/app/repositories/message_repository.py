@@ -114,6 +114,10 @@ class SqlAlchemyMessageRepository:
 
     @staticmethod
     def _to_schema(model: MessageModel) -> ChatMessage:
+        gen_meta = model.generation_metadata_json or {}
+        inferred_suff = gen_meta.get("context_sufficiency") if isinstance(gen_meta, dict) else None
+        if inferred_suff is None and model.role == "assistant":
+            inferred_suff = "insufficient" if model.insufficient_context else "sufficient"
         return ChatMessage(
             message_id=model.id,
             conversation_id=model.conversation_id,
@@ -123,6 +127,7 @@ class SqlAlchemyMessageRepository:
             rewritten_query=model.rewritten_query,
             sources=model.sources_json or [],
             insufficient_context=model.insufficient_context,
+            context_sufficiency=inferred_suff,
             warnings=model.warnings_json or [],
             provider=model.provider,
             model=model.model,

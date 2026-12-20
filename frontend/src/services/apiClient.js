@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(
+const API_BASE_URL = (import.meta.env?.VITE_API_BASE_URL || '/api').replace(
   /\/+$/,
   ''
 );
@@ -17,21 +17,55 @@ function buildUrl(endpoint) {
   return `${API_BASE_URL}${normalizedEndpoint}`;
 }
 
+function getCookie(name) {
+  if (typeof document === 'undefined') return null;
+  const match = document.cookie
+    .split('; ')
+    .find((row) => row.startsWith(`${name}=`));
+  return match ? decodeURIComponent(match.split('=')[1]) : null;
+}
+
+function attachCsrfHeader(method, headers = {}) {
+  const upper = (method || 'GET').toUpperCase();
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(upper)) {
+    const csrf = getCookie('documind_csrf_token');
+    if (csrf) {
+      return { ...headers, 'X-CSRF-Token': csrf };
+    }
+  }
+  return headers;
+}
+
 async function request(endpoint, options = {}) {
+  const method = options.method || 'GET';
   const response = await fetch(buildUrl(endpoint), {
-    headers: {
+    credentials: 'include',
+    ...options,
+    headers: attachCsrfHeader(method, {
       'Content-Type': 'application/json',
       ...options.headers,
-    },
-    ...options,
+    }),
   });
 
+  if (response.status === 204 || response.status === 205) {
+    return null;
+  }
+
+  const rawText = await response.text();
   const contentType = response.headers.get('content-type') || '';
-  const data = contentType.includes('application/json')
-    ? await response.json()
-    : null;
+  let data = null;
+  if (rawText && rawText.trim() && contentType.includes('json')) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+  }
 
   if (!response.ok) {
+    if (response.status === 401 && !endpoint.startsWith('/auth/')) {
+      window.dispatchEvent(new CustomEvent('documind:unauthorized'));
+    }
     const message =
       data?.error?.message || `Request failed with status ${response.status}`;
     throw new ApiError(message, response.status, data?.error?.details ?? null);
@@ -44,6 +78,11 @@ function upload(endpoint, formData, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', buildUrl(endpoint));
+    xhr.withCredentials = true;
+    const csrf = getCookie('documind_csrf_token');
+    if (csrf) {
+      xhr.setRequestHeader('X-CSRF-Token', csrf);
+    }
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && typeof onProgress === 'function') {
