@@ -1,10 +1,16 @@
 """Document upload and management API routes."""
 
 from fastapi import APIRouter, Body, Depends, File, Query, UploadFile, status
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
+from app.api.dependencies import get_current_user
 from app.core.config import Settings, get_settings
+from app.core.exceptions import AppError
+from app.db.models import UserModel
+from app.db.session import get_db_session
 from app.repositories.chunk_repository import JsonChunkRepository
-from app.repositories.document_repository import JsonDocumentRepository
+from app.repositories.document_repository import SqlAlchemyDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
 from app.repositories.extraction_repository import JsonExtractionRepository
 from app.repositories.qdrant_repository import (
@@ -15,6 +21,7 @@ from app.schemas.chunk import ChunkConfigRequest, ChunkingResult, ChunkRecord
 from app.schemas.document import (
     DocumentDeleteResponse,
     DocumentListResponse,
+    DocumentProcessResponse,
     DocumentResponse,
     DocumentUploadResponse,
 )
@@ -29,6 +36,7 @@ from app.schemas.vector_index import (
     DocumentIndexStatusResponse,
 )
 from app.services.chunking_service import ChunkingService
+from app.services.document_ingestion_service import DocumentIngestionService
 from app.services.document_service import DocumentService
 from app.services.embedding_service import EmbeddingService
 from app.services.extraction_service import ExtractionService
@@ -40,10 +48,12 @@ router = APIRouter(prefix="/documents", tags=["Documents"])
 
 def get_document_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
 ) -> DocumentService:
     """Dependency provider for DocumentService."""
     storage_service = LocalStorageService(settings)
-    repository = JsonDocumentRepository(settings.metadata_file)
+    repository = SqlAlchemyDocumentRepository(session, owner_id=current_user.id)
     extraction_repository = JsonExtractionRepository(settings.extractions_dir)
     chunk_repository = JsonChunkRepository(settings.chunks_dir)
     embedding_repository = JsonEmbeddingRepository(settings.embeddings_dir)
@@ -60,27 +70,36 @@ def get_document_service(
         chunk_repository=chunk_repository,
         embedding_repository=embedding_repository,
         qdrant_repository=qdrant_repository,
+        owner_id=current_user.id,
     )
 
 
 def get_extraction_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
 ) -> ExtractionService:
     """Dependency provider for ExtractionService."""
     return ExtractionService(
         settings=settings,
-        document_repository=JsonDocumentRepository(settings.metadata_file),
+        document_repository=SqlAlchemyDocumentRepository(
+            session, owner_id=current_user.id
+        ),
         extraction_repository=JsonExtractionRepository(settings.extractions_dir),
     )
 
 
 def get_chunking_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
 ) -> ChunkingService:
     """Dependency provider for ChunkingService."""
     return ChunkingService(
         settings=settings,
-        document_repository=JsonDocumentRepository(settings.metadata_file),
+        document_repository=SqlAlchemyDocumentRepository(
+            session, owner_id=current_user.id
+        ),
         extraction_repository=JsonExtractionRepository(settings.extractions_dir),
         chunk_repository=JsonChunkRepository(settings.chunks_dir),
     )
@@ -88,11 +107,15 @@ def get_chunking_service(
 
 def get_document_embedding_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
 ) -> EmbeddingService:
     """Dependency provider for EmbeddingService on document routes."""
     return EmbeddingService(
         settings=settings,
-        document_repository=JsonDocumentRepository(settings.metadata_file),
+        document_repository=SqlAlchemyDocumentRepository(
+            session, owner_id=current_user.id
+        ),
         chunk_repository=JsonChunkRepository(settings.chunks_dir),
         embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
     )
@@ -100,6 +123,8 @@ def get_document_embedding_service(
 
 def get_vector_index_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
 ) -> VectorIndexService:
     """Dependency provider for VectorIndexService."""
     qdrant_repo = QdrantVectorRepository(
@@ -110,10 +135,32 @@ def get_vector_index_service(
     )
     return VectorIndexService(
         settings=settings,
-        document_repository=JsonDocumentRepository(settings.metadata_file),
+        document_repository=SqlAlchemyDocumentRepository(
+            session, owner_id=current_user.id
+        ),
         chunk_repository=JsonChunkRepository(settings.chunks_dir),
         embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
         qdrant_repository=qdrant_repo,
+    )
+
+
+def get_document_ingestion_service(
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
+    extraction_service: ExtractionService = Depends(get_extraction_service),
+    chunking_service: ChunkingService = Depends(get_chunking_service),
+    embedding_service: EmbeddingService = Depends(get_document_embedding_service),
+    vector_index_service: VectorIndexService = Depends(get_vector_index_service),
+) -> DocumentIngestionService:
+    """Dependency provider for end-to-end DocumentIngestionService."""
+    return DocumentIngestionService(
+        document_repository=SqlAlchemyDocumentRepository(
+            session, owner_id=current_user.id
+        ),
+        extraction_service=extraction_service,
+        chunking_service=chunking_service,
+        embedding_service=embedding_service,
+        vector_index_service=vector_index_service,
     )
 
 
@@ -125,10 +172,46 @@ def get_vector_index_service(
 )
 async def upload_document(
     file: UploadFile = File(...),
+    auto_process: bool = Query(default=False),
     service: DocumentService = Depends(get_document_service),
+    ingestion_service: DocumentIngestionService = Depends(
+        get_document_ingestion_service
+    ),
 ) -> DocumentUploadResponse:
-    """Upload a single document (PDF, DOCX, TXT, or CSV)."""
-    return await service.upload_document(file)
+    """Upload a document and optionally run extract -> chunk -> embed -> index."""
+    upload_result = await service.upload_document(file)
+    if not auto_process:
+        return upload_result
+
+    try:
+        process_result = await run_in_threadpool(
+            ingestion_service.process_document,
+            upload_result.document.document_id,
+        )
+        return DocumentUploadResponse(
+            message="Document uploaded, processed, and indexed successfully.",
+            document=process_result.document,
+        )
+    except AppError as exc:
+        updated_doc = service.get_document(upload_result.document.document_id)
+        return DocumentUploadResponse(
+            message=f"Document uploaded, but processing failed: {exc.message}",
+            document=updated_doc,
+            processing_error=exc.message,
+        )
+
+
+@router.post(
+    "/{document_id}/process",
+    response_model=DocumentProcessResponse,
+    summary="Process and Index Document",
+)
+async def process_document(
+    document_id: str,
+    service: DocumentIngestionService = Depends(get_document_ingestion_service),
+) -> DocumentProcessResponse:
+    """Run remaining ingestion stages (extract -> chunk -> embed -> index) for a document."""
+    return await run_in_threadpool(service.process_document, document_id)
 
 
 @router.get(

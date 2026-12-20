@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings, get_settings
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 
 
 @pytest.fixture()
@@ -16,6 +17,7 @@ def isolated_client(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
     test_settings = Settings(storage_dir=tmp_path / "storage")
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: test_settings
+    apply_legacy_auth_and_db(app, tmp_path)
     with TestClient(app) as client:
         yield client, test_settings
 
@@ -100,12 +102,14 @@ def test_chunks_persist_across_restart_and_cleanup_on_delete(tmp_path: Path) -> 
 
     app1 = create_app()
     app1.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app1, tmp_path)
     with TestClient(app1) as c1:
         doc_id = _upload_and_extract_txt(c1, "Persistent chunk content.")
         assert c1.post(f"/api/documents/{doc_id}/chunk").status_code == 200
 
     app2 = create_app()
     app2.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app2, tmp_path)
     with TestClient(app2) as c2:
         resp = c2.get(f"/api/documents/{doc_id}/chunks")
         assert resp.status_code == 200

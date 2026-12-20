@@ -1,10 +1,14 @@
 """Semantic retrieval API routes."""
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_current_user
 from app.core.config import Settings, get_settings
+from app.db.models import UserModel
+from app.db.session import get_db_session
 from app.repositories.chunk_repository import JsonChunkRepository
-from app.repositories.document_repository import JsonDocumentRepository
+from app.repositories.document_repository import SqlAlchemyDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
 from app.repositories.qdrant_repository import (
     QdrantVectorRepository,
@@ -21,11 +25,15 @@ router = APIRouter(prefix="/retrieval", tags=["Retrieval"])
 
 def get_retrieval_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
 ) -> RetrievalService:
     """Dependency provider for RetrievalService."""
     embedding_service = EmbeddingService(
         settings=settings,
-        document_repository=JsonDocumentRepository(settings.metadata_file),
+        document_repository=SqlAlchemyDocumentRepository(
+            session, owner_id=current_user.id
+        ),
         chunk_repository=JsonChunkRepository(settings.chunks_dir),
         embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
     )
@@ -49,10 +57,11 @@ def get_retrieval_service(
 )
 async def semantic_search(
     payload: RetrievalSearchRequest,
+    current_user: UserModel = Depends(get_current_user),
     service: RetrievalService = Depends(get_retrieval_service),
 ) -> RetrievalSearchResponse:
     """Retrieve matching chunks with optional hybrid fusion, dedup, reranking, and context selection."""
-    return service.search(payload)
+    return service.search(payload, owner_id=current_user.id)
 
 
 @router.post(
@@ -62,8 +71,9 @@ async def semantic_search(
 )
 async def evaluate_retrieval(
     payload: EvaluationRequest,
+    current_user: UserModel = Depends(get_current_user),
     service: RetrievalService = Depends(get_retrieval_service),
 ) -> EvaluationResponse:
     """Compute Precision@K, Recall@K, MRR, and NDCG@K over explicit relevance judgments."""
-    return EvaluationService(service).evaluate(payload)
+    return EvaluationService(service).evaluate(payload, owner_id=current_user.id)
 

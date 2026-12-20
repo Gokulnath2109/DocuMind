@@ -14,6 +14,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.core.keyword_search import reciprocal_rank_fusion, score_bm25, tokenize_keywords
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.repositories.chunk_repository import JsonChunkRepository
 from app.repositories.document_repository import JsonDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
@@ -286,6 +287,12 @@ def test_hybrid_search_api_endpoint_and_backward_compatibility(tmp_path: Path) -
     client_q = QdrantClient(":memory:")
     q_repo = QdrantVectorRepository(client=client_q, collection_name=settings.qdrant_collection_name, vector_size=384)
     q_repo.ensure_collection()
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app, tmp_path)
+    from app.api.dependencies import get_current_user
+    owner_id = app.dependency_overrides[get_current_user]().id
+
     doc_id = str(uuid.uuid4())
     cid = str(uuid.uuid4())
     q_repo.upsert_document_points(
@@ -295,6 +302,7 @@ def test_hybrid_search_api_endpoint_and_backward_compatibility(tmp_path: Path) -
                 id=point_id_for_chunk(cid),
                 vector=_vec(1.0, 0.0),
                 payload={
+                    "owner_id": owner_id,
                     "document_id": doc_id,
                     "chunk_id": cid,
                     "chunk_index": 1,
@@ -308,8 +316,6 @@ def test_hybrid_search_api_endpoint_and_backward_compatibility(tmp_path: Path) -
         ],
     )
 
-    app = create_app()
-    app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_retrieval_service] = lambda: RetrievalService(
         settings=settings, embedding_service=emb_service, qdrant_repository=q_repo
     )

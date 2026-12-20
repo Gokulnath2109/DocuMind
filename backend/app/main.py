@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
+from app.db.session import close_cached_engines
 from app.repositories.qdrant_repository import close_cached_qdrant_clients
 
 
@@ -18,6 +19,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and clean shutdown of local resources."""
     yield
     close_cached_qdrant_clients()
+    close_cached_engines()
 
 
 def create_app() -> FastAPI:

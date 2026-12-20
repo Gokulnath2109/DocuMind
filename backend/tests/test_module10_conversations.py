@@ -12,6 +12,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.llm.base import BaseLLMProvider, LLMGenerationRequest, LLMGenerationResponse
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.prompts.rag_prompts import INSUFFICIENT_CONTEXT_ANSWER
 from app.repositories.conversation_repository import JsonConversationRepository
 from app.repositories.message_repository import JsonMessageRepository
@@ -33,7 +34,7 @@ class _RecordingRetrievalService:
         self.queries: List[str] = []
         self._chunks_by_query = chunks_by_query or {}
 
-    def search(self, request) -> RetrievalSearchResponse:
+    def search(self, request, owner_id: Optional[str] = None) -> RetrievalSearchResponse:
         self.queries.append(request.query)
         chunks = self._chunks_by_query.get(
             request.query,
@@ -294,6 +295,7 @@ def test_five_turn_conversation_provider_switching_and_failure_safety(tmp_path: 
 
 def test_conversation_management_api_endpoints(tmp_path: Path) -> None:
     app = create_app()
+    apply_legacy_auth_and_db(app, tmp_path)
     svc = _build_service(tmp_path)
     app.dependency_overrides[get_conversation_service] = lambda: svc
 

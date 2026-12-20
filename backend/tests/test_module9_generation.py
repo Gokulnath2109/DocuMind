@@ -1,6 +1,7 @@
 """Automated unit and integration tests for Module 9: LLM Integration."""
 
 import asyncio
+from pathlib import Path
 from typing import List, Optional
 
 import httpx
@@ -15,6 +16,7 @@ from app.llm.factory import create_llm_provider
 from app.llm.gemini_provider import GeminiLLMProvider
 from app.llm.ollama_provider import OllamaLLMProvider
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.prompts.rag_prompts import INSUFFICIENT_CONTEXT_ANSWER, build_rag_prompt
 from app.schemas.generation import GenerationRequest
 from app.schemas.retrieval import RetrievalSearchResponse, RetrievedChunk
@@ -50,7 +52,7 @@ class _FakeRetrievalService:
         self._chunks = chunks
         self.last_request = None
 
-    def search(self, request) -> RetrievalSearchResponse:
+    def search(self, request, owner_id: Optional[str] = None) -> RetrievalSearchResponse:
         self.last_request = request
         return RetrievalSearchResponse(
             query=request.query,
@@ -286,8 +288,9 @@ def test_generation_service_pipeline_and_hallucination_controls() -> None:
     asyncio.run(_run())
 
 
-def test_generation_api_endpoint_and_validation() -> None:
+def test_generation_api_endpoint_and_validation(tmp_path: Path) -> None:
     app = create_app()
+    apply_legacy_auth_and_db(app, tmp_path)
     fake_provider = _ControlledFakeProvider("Answer [Source 1].", provider="ollama")
     service = GenerationService(
         settings=Settings(),
@@ -394,3 +397,135 @@ def test_insufficient_answer_detection_variants_and_no_false_positives() -> None
     ]
     for text in grounded_answers:
         assert _is_insufficient_answer(text) is False
+
+
+def test_three_state_context_sufficiency_sufficient_partial_and_insufficient() -> None:
+    from app.prompts.rag_prompts import SYSTEM_PROMPT
+
+    assert "SUFFICIENT" in SYSTEM_PROMPT
+    assert "PARTIAL" in SYSTEM_PROMPT
+    assert "INSUFFICIENT" in SYSTEM_PROMPT
+    assert "According to the provided documents" in SYSTEM_PROMPT
+
+    async def _run() -> None:
+        chunks = [
+            RetrievedChunk(
+                chunk_id="c-str",
+                document_id="doc-py",
+                chunk_index=1,
+                content="str() converts an argument to a string.",
+                similarity_score=0.81,
+                content_type="text",
+                source_metadata={"type": "pdf", "page_number": 42},
+            ),
+            RetrievedChunk(
+                chunk_id="c-any",
+                document_id="doc-py",
+                chunk_index=2,
+                content="any() can be used to check whether any element satisfies a condition.",
+                similarity_score=0.79,
+                content_type="text",
+                source_metadata={"type": "pdf", "page_number": 43},
+            ),
+        ]
+
+        # 1. PARTIAL context
+        partial_answer = (
+            "According to the provided documents, str() converts a value into a string [Source 1], "
+            "while any() checks whether at least one element in an iterable satisfies a condition [Source 2].\n\n"
+            "However, the documents do not establish which built-in functions are the most commonly used in Python. "
+            "Therefore, I cannot provide a reliable ranking based on these documents."
+        )
+        partial_svc = GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(partial_answer),
+        )
+        partial_resp = await partial_svc.generate_answer(
+            GenerationRequest(question="What are the most used built-in functions in Python?")
+        )
+        assert partial_resp.status == "completed"
+        assert partial_resp.context_sufficiency == "partial"
+        assert partial_resp.insufficient_context is False
+        assert len(partial_resp.sources) == 2
+        assert partial_resp.sources[0].document_id == "doc-py"
+        assert any("partially answered" in w for w in partial_resp.warnings)
+
+        # 2. SUFFICIENT context
+        sufficient_svc = GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(
+                "str() converts an argument to a string [Source 1]."
+            ),
+        )
+        sufficient_resp = await sufficient_svc.generate_answer(
+            GenerationRequest(question="What does str() do?")
+        )
+        assert sufficient_resp.status == "completed"
+        assert sufficient_resp.context_sufficiency == "sufficient"
+        assert sufficient_resp.insufficient_context is False
+        assert len(sufficient_resp.sources) == 2
+
+        # 3. INSUFFICIENT context (pure refusal)
+        insufficient_svc = GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(
+                "The provided documents do not contain sufficient information to answer this question."
+            ),
+        )
+        insufficient_resp = await insufficient_svc.generate_answer(
+            GenerationRequest(question="Who invented Java?")
+        )
+        assert insufficient_resp.status == "insufficient_context"
+        assert insufficient_resp.context_sufficiency == "insufficient"
+        assert insufficient_resp.insufficient_context is True
+
+        # 4. Sufficient answer whose subject matter contains "does not establish"
+        subj_resp = await GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(
+                "According to the provided documents, correlation does not establish causation [Source 1]."
+            ),
+        ).generate_answer(GenerationRequest(question="What does correlation establish?"))
+        assert subj_resp.context_sufficiency == "sufficient"
+        assert subj_resp.status == "completed"
+
+        # 5. Partial answer with alternative wording
+        alt_partial_resp = await GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(
+                "Based on the provided documents, str() converts values to strings [Source 1]. "
+                "Note that the sources do not specify performance benchmarks."
+            ),
+        ).generate_answer(GenerationRequest(question="How fast is str()?"))
+        assert alt_partial_resp.context_sufficiency == "partial"
+        assert alt_partial_resp.status == "completed"
+
+        # 6. Refusal using unfamiliar wording -> insufficient (not sufficient)
+        unfamiliar_refusal_resp = await GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(
+                "I am unable to answer that because it is outside the provided text."
+            ),
+        ).generate_answer(GenerationRequest(question="Who invented Java?"))
+        assert unfamiliar_refusal_resp.context_sufficiency == "insufficient"
+        assert unfamiliar_refusal_resp.insufficient_context is True
+
+        # 7. Invalid source citation numbers + refusal wording -> insufficient + warning
+        bad_cite_resp = await GenerationService(
+            settings=Settings(gemini_api_key="k"),
+            retrieval_service=_FakeRetrievalService(chunks),  # type: ignore[arg-type]
+            provider_factory=lambda s, p: _ControlledFakeProvider(
+                "The documents do not contain information about Java [Source 99]."
+            ),
+        ).generate_answer(GenerationRequest(question="Who invented Java?"))
+        assert bad_cite_resp.context_sufficiency == "insufficient"
+        assert bad_cite_resp.insufficient_context is True
+        assert any("non-existent source numbers: [99]" in w for w in bad_cite_resp.warnings)
+
+    asyncio.run(_run())

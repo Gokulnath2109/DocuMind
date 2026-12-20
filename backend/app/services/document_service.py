@@ -44,6 +44,7 @@ class DocumentService:
         chunk_repository: ChunkRepository | None = None,
         embedding_repository: EmbeddingRepository | None = None,
         qdrant_repository: QdrantVectorRepository | None = None,
+        owner_id: str | None = None,
     ) -> None:
         self._storage = storage_service
         self._repository = repository
@@ -51,6 +52,7 @@ class DocumentService:
         self._chunk_repository = chunk_repository
         self._embedding_repository = embedding_repository
         self._qdrant_repository = qdrant_repository
+        self._owner_id = owner_id
 
     async def upload_document(self, upload_file: UploadFile) -> DocumentUploadResponse:
         """Validate, store, and record metadata for an uploaded document."""
@@ -58,6 +60,7 @@ class DocumentService:
 
         metadata = DocumentMetadata(
             document_id=stored.document_id,
+            owner_id=self._owner_id,
             original_filename=stored.original_filename,
             stored_filename=stored.stored_filename,
             file_extension=stored.file_extension,

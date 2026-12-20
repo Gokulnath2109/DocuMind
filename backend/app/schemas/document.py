@@ -1,7 +1,7 @@
 """Pydantic schemas for document upload and metadata management."""
 
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 
 from pydantic import BaseModel
 
@@ -10,6 +10,7 @@ class DocumentMetadata(BaseModel):
     """Internal document metadata model (includes internal storage_path)."""
 
     document_id: str
+    owner_id: Optional[str] = None
     original_filename: str
     stored_filename: str
     file_extension: str
@@ -52,6 +53,15 @@ class DocumentUploadResponse(BaseModel):
 
     message: str
     document: DocumentResponse
+    processing_error: Optional[str] = None
+
+
+class DocumentProcessResponse(BaseModel):
+    """Structured response returned after running the document ingestion pipeline."""
+
+    message: str
+    document: DocumentResponse
+    stages_executed: List[str]
 
 
 class DocumentListResponse(BaseModel):

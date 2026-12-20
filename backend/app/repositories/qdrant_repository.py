@@ -1,9 +1,11 @@
 """Qdrant vector database repository for collection, point, and filter operations."""
 
+import os
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from weakref import WeakKeyDictionary
 
 from fastapi import status
 from qdrant_client import QdrantClient
@@ -26,21 +28,35 @@ from app.schemas.vector_index import IndexedPointSummary
 
 _QDRANT_CLIENT_CACHE: Dict[Path, QdrantClient] = {}
 _QDRANT_CLIENT_LOCK = threading.Lock()
+# Per-client re-entrant lock serializing local SQLite-backed QdrantClient calls within one process.
+_QDRANT_OP_LOCKS: WeakKeyDictionary[QdrantClient, threading.RLock] = WeakKeyDictionary()
+_QDRANT_OP_LOCKS_GUARD = threading.Lock()
+
+
+def get_qdrant_client_lock(client: QdrantClient) -> threading.RLock:
+    """Return the per-client RLock used to serialize QdrantClient operations in-process."""
+    with _QDRANT_OP_LOCKS_GUARD:
+        lock = _QDRANT_OP_LOCKS.get(client)
+        if lock is None:
+            lock = threading.RLock()
+            _QDRANT_OP_LOCKS[client] = lock
+        return lock
+
+
+def _normalize_qdrant_path(qdrant_path: Path) -> Path:
+    """Create directory if needed before resolve() so Windows GetFinalPathNameByHandle is consistent."""
+    qdrant_path.mkdir(parents=True, exist_ok=True)
+    return Path(os.path.normcase(str(qdrant_path.resolve())))
 
 
 def get_cached_qdrant_client(qdrant_path: Path) -> QdrantClient:
     """Thread-safe lazy initializer for local persistent QdrantClient."""
-    resolved = qdrant_path.resolve()
-    client = _QDRANT_CLIENT_CACHE.get(resolved)
-    if client is not None:
-        return client
-
     with _QDRANT_CLIENT_LOCK:
+        resolved = _normalize_qdrant_path(qdrant_path)
         client = _QDRANT_CLIENT_CACHE.get(resolved)
         if client is not None:
             return client
         try:
-            resolved.mkdir(parents=True, exist_ok=True)
             client = QdrantClient(path=str(resolved))
         except Exception as exc:
             raise AppError(
@@ -56,7 +72,7 @@ def close_cached_qdrant_clients(qdrant_path: Optional[Path] = None) -> None:
     """Close and evict cached QdrantClient(s) to release local file locks."""
     with _QDRANT_CLIENT_LOCK:
         if qdrant_path is not None:
-            resolved = qdrant_path.resolve()
+            resolved = _normalize_qdrant_path(qdrant_path) if qdrant_path.exists() else Path(os.path.normcase(str(qdrant_path.resolve())))
             client = _QDRANT_CLIENT_CACHE.pop(resolved, None)
             if client is not None:
                 try:
@@ -92,12 +108,21 @@ def _document_filter(document_id: str) -> Filter:
     )
 
 
-def _build_search_filter(filters: Optional[RetrievalFilters]) -> Optional[Filter]:
-    """Build a Qdrant Filter combining all requested metadata filters with AND."""
-    if filters is None:
-        return None
-
+def _build_search_filter(
+    filters: Optional[RetrievalFilters],
+    owner_id: Optional[str] = None,
+) -> Optional[Filter]:
+    """Build a Qdrant Filter combining owner_id and requested metadata filters with AND."""
     must_conditions: List[Any] = []
+    if owner_id is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="owner_id",
+                match=MatchValue(value=owner_id),
+            )
+        )
+    if filters is None:
+        return Filter(must=must_conditions) if must_conditions else None
     if filters.document_id is not None:
         must_conditions.append(
             FieldCondition(
@@ -169,68 +194,75 @@ class QdrantVectorRepository:
         self._collection_name = collection_name
         self._vector_size = vector_size
         self._upsert_batch_size = upsert_batch_size
+        self._lock = get_qdrant_client_lock(client)
 
     def ensure_collection(self) -> None:
         """Create the collection if missing, or validate existing collection config."""
-        try:
-            exists = self._client.collection_exists(self._collection_name)
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_CONNECTION_ERROR",
-                message="Failed to inspect Qdrant collection.",
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            ) from exc
-
-        if not exists:
+        with self._lock:
             try:
-                self._client.create_collection(
-                    collection_name=self._collection_name,
-                    vectors_config=VectorParams(
-                        size=self._vector_size,
-                        distance=Distance.COSINE,
-                    ),
-                )
-                self._client.create_payload_index(
-                    collection_name=self._collection_name,
-                    field_name="document_id",
-                    field_schema=PayloadSchemaType.KEYWORD,
-                )
-                return
+                exists = self._client.collection_exists(self._collection_name)
             except Exception as exc:
                 raise AppError(
-                    code="QDRANT_COLLECTION_ERROR",
-                    message=f"Failed to create Qdrant collection '{self._collection_name}'.",
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    code="QDRANT_CONNECTION_ERROR",
+                    message="Failed to inspect Qdrant collection.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 ) from exc
 
-        # Validate existing collection configuration without recreating it.
-        try:
-            info = self._client.get_collection(self._collection_name)
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_CONNECTION_ERROR",
-                message=f"Failed to read configuration for collection '{self._collection_name}'.",
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            ) from exc
+            if not exists:
+                try:
+                    self._client.create_collection(
+                        collection_name=self._collection_name,
+                        vectors_config=VectorParams(
+                            size=self._vector_size,
+                            distance=Distance.COSINE,
+                        ),
+                    )
+                    self._client.create_payload_index(
+                        collection_name=self._collection_name,
+                        field_name="document_id",
+                        field_schema=PayloadSchemaType.KEYWORD,
+                    )
+                    self._client.create_payload_index(
+                        collection_name=self._collection_name,
+                        field_name="owner_id",
+                        field_schema=PayloadSchemaType.KEYWORD,
+                    )
+                    return
+                except Exception as exc:
+                    raise AppError(
+                        code="QDRANT_COLLECTION_ERROR",
+                        message=f"Failed to create Qdrant collection '{self._collection_name}'.",
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    ) from exc
 
-        vectors_cfg = info.config.params.vectors
-        if not isinstance(vectors_cfg, VectorParams):
-            raise AppError(
-                code="QDRANT_COLLECTION_MISMATCH",
-                message=f"Collection '{self._collection_name}' uses an unsupported vector schema.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            # Validate existing collection configuration without recreating it.
+            try:
+                info = self._client.get_collection(self._collection_name)
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_CONNECTION_ERROR",
+                    message=f"Failed to read configuration for collection '{self._collection_name}'.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
 
-        if vectors_cfg.size != self._vector_size or vectors_cfg.distance != Distance.COSINE:
-            raise AppError(
-                code="QDRANT_COLLECTION_MISMATCH",
-                message=(
-                    f"Collection '{self._collection_name}' configuration mismatch: "
-                    f"expected size={self._vector_size}, distance=Cosine; "
-                    f"got size={vectors_cfg.size}, distance={vectors_cfg.distance}."
-                ),
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            )
+            vectors_cfg = info.config.params.vectors
+            if not isinstance(vectors_cfg, VectorParams):
+                raise AppError(
+                    code="QDRANT_COLLECTION_MISMATCH",
+                    message=f"Collection '{self._collection_name}' uses an unsupported vector schema.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+
+            if vectors_cfg.size != self._vector_size or vectors_cfg.distance != Distance.COSINE:
+                raise AppError(
+                    code="QDRANT_COLLECTION_MISMATCH",
+                    message=(
+                        f"Collection '{self._collection_name}' configuration mismatch: "
+                        f"expected size={self._vector_size}, distance=Cosine; "
+                        f"got size={vectors_cfg.size}, distance={vectors_cfg.distance}."
+                    ),
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
 
     def _scroll_document_records(
         self, document_id: str, with_payload: bool
@@ -262,6 +294,14 @@ class QdrantVectorRepository:
 
         Returns (indexed_count, stale_points_removed).
         """
+        with self._lock:
+            return self._upsert_document_points_locked(document_id, points)
+
+    def _upsert_document_points_locked(
+        self,
+        document_id: str,
+        points: Sequence[PointStruct],
+    ) -> Tuple[int, int]:
         self.ensure_collection()
 
         try:
@@ -343,16 +383,17 @@ class QdrantVectorRepository:
 
     def get_document_points(self, document_id: str) -> List[IndexedPointSummary]:
         """Return all indexed point summaries belonging to a single document."""
-        try:
-            if not self._client.collection_exists(self._collection_name):
-                return []
-            records = self._scroll_document_records(document_id, with_payload=True)
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_QUERY_ERROR",
-                message="Failed to query Qdrant points for document.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            ) from exc
+        with self._lock:
+            try:
+                if not self._client.collection_exists(self._collection_name):
+                    return []
+                records = self._scroll_document_records(document_id, with_payload=True)
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_QUERY_ERROR",
+                    message="Failed to query Qdrant points for document.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ) from exc
 
         summaries: List[IndexedPointSummary] = []
         for rec in records:
@@ -376,31 +417,32 @@ class QdrantVectorRepository:
 
     def delete_document_points(self, document_id: str) -> int:
         """Delete all Qdrant points for a document and return the count deleted."""
-        try:
-            if not self._client.collection_exists(self._collection_name):
-                return 0
-            doc_filter = _document_filter(document_id)
-            count_res = self._client.count(
-                collection_name=self._collection_name,
-                count_filter=doc_filter,
-                exact=True,
-            )
-            existing_count = int(count_res.count)
-            if existing_count == 0:
-                return 0
+        with self._lock:
+            try:
+                if not self._client.collection_exists(self._collection_name):
+                    return 0
+                doc_filter = _document_filter(document_id)
+                count_res = self._client.count(
+                    collection_name=self._collection_name,
+                    count_filter=doc_filter,
+                    exact=True,
+                )
+                existing_count = int(count_res.count)
+                if existing_count == 0:
+                    return 0
 
-            self._client.delete(
-                collection_name=self._collection_name,
-                points_selector=FilterSelector(filter=doc_filter),
-                wait=True,
-            )
-            return existing_count
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_DELETE_ERROR",
-                message="Failed to delete document vectors from Qdrant.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            ) from exc
+                self._client.delete(
+                    collection_name=self._collection_name,
+                    points_selector=FilterSelector(filter=doc_filter),
+                    wait=True,
+                )
+                return existing_count
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_DELETE_ERROR",
+                    message="Failed to delete document vectors from Qdrant.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ) from exc
 
     def search_points(
         self,
@@ -408,41 +450,43 @@ class QdrantVectorRepository:
         top_k: int,
         min_score: Optional[float] = None,
         filters: Optional[RetrievalFilters] = None,
+        owner_id: Optional[str] = None,
     ) -> List[RetrievedChunk]:
         """Search Qdrant for the top-K most similar points matching optional filters."""
-        try:
-            exists = self._client.collection_exists(self._collection_name)
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_CONNECTION_ERROR",
-                message="Failed to inspect Qdrant collection before search.",
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            ) from exc
+        with self._lock:
+            try:
+                exists = self._client.collection_exists(self._collection_name)
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_CONNECTION_ERROR",
+                    message="Failed to inspect Qdrant collection before search.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
 
-        if not exists:
-            raise AppError(
-                code="COLLECTION_NOT_FOUND",
-                message=f"Qdrant collection '{self._collection_name}' does not exist. Index a document first.",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
+            if not exists:
+                raise AppError(
+                    code="COLLECTION_NOT_FOUND",
+                    message=f"Qdrant collection '{self._collection_name}' does not exist. Index a document first.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
 
-        query_filter = _build_search_filter(filters)
-        try:
-            response = self._client.query_points(
-                collection_name=self._collection_name,
-                query=list(query_vector),
-                query_filter=query_filter,
-                limit=top_k,
-                score_threshold=min_score,
-                with_payload=True,
-                with_vectors=False,
-            )
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_SEARCH_ERROR",
-                message="Failed to execute semantic search in Qdrant.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            ) from exc
+            query_filter = _build_search_filter(filters, owner_id=owner_id)
+            try:
+                response = self._client.query_points(
+                    collection_name=self._collection_name,
+                    query=list(query_vector),
+                    query_filter=query_filter,
+                    limit=top_k,
+                    score_threshold=min_score,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_SEARCH_ERROR",
+                    message="Failed to execute semantic search in Qdrant.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ) from exc
 
         results: List[RetrievedChunk] = []
         for pt in response.points:
@@ -467,57 +511,59 @@ class QdrantVectorRepository:
         query_terms: Sequence[str],
         limit: int,
         filters: Optional[RetrievalFilters] = None,
+        owner_id: Optional[str] = None,
     ) -> List[RetrievedChunk]:
         """Fetch bounded candidate points matching metadata filters and any query term."""
-        try:
-            exists = self._client.collection_exists(self._collection_name)
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_CONNECTION_ERROR",
-                message="Failed to inspect Qdrant collection before keyword search.",
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            ) from exc
+        with self._lock:
+            try:
+                exists = self._client.collection_exists(self._collection_name)
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_CONNECTION_ERROR",
+                    message="Failed to inspect Qdrant collection before keyword search.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
 
-        if not exists:
-            raise AppError(
-                code="COLLECTION_NOT_FOUND",
-                message=f"Qdrant collection '{self._collection_name}' does not exist. Index a document first.",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
+            if not exists:
+                raise AppError(
+                    code="COLLECTION_NOT_FOUND",
+                    message=f"Qdrant collection '{self._collection_name}' does not exist. Index a document first.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
 
-        if not query_terms:
-            return []
+            if not query_terms:
+                return []
 
-        # Include original casing + case variants because Qdrant local-mode MatchText is case-sensitive.
-        text_conditions: List[FieldCondition] = []
-        seen_variants: set[str] = set()
-        for term in query_terms[:10]:
-            for variant in (term, term.lower(), term.capitalize(), term.upper()):
-                if variant and variant not in seen_variants:
-                    seen_variants.add(variant)
-                    text_conditions.append(
-                        FieldCondition(key="content", match=MatchText(text=variant))
-                    )
+            # Include original casing + case variants because Qdrant local-mode MatchText is case-sensitive.
+            text_conditions: List[FieldCondition] = []
+            seen_variants: set[str] = set()
+            for term in query_terms[:10]:
+                for variant in (term, term.lower(), term.capitalize(), term.upper()):
+                    if variant and variant not in seen_variants:
+                        seen_variants.add(variant)
+                        text_conditions.append(
+                            FieldCondition(key="content", match=MatchText(text=variant))
+                        )
 
-        base_filter = _build_search_filter(filters)
-        must_conditions: List[Any] = list(base_filter.must) if base_filter and base_filter.must else []
-        must_conditions.append(Filter(should=text_conditions))
-        scroll_filter = Filter(must=must_conditions)
+            base_filter = _build_search_filter(filters, owner_id=owner_id)
+            must_conditions: List[Any] = list(base_filter.must) if base_filter and base_filter.must else []
+            must_conditions.append(Filter(should=text_conditions))
+            scroll_filter = Filter(must=must_conditions)
 
-        try:
-            points, _ = self._client.scroll(
-                collection_name=self._collection_name,
-                scroll_filter=scroll_filter,
-                limit=limit,
-                with_payload=True,
-                with_vectors=False,
-            )
-        except Exception as exc:
-            raise AppError(
-                code="QDRANT_SEARCH_ERROR",
-                message="Failed to execute keyword candidate search in Qdrant.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            ) from exc
+            try:
+                points, _ = self._client.scroll(
+                    collection_name=self._collection_name,
+                    scroll_filter=scroll_filter,
+                    limit=limit,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_SEARCH_ERROR",
+                    message="Failed to execute keyword candidate search in Qdrant.",
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ) from exc
 
         candidates: List[RetrievedChunk] = []
         for pt in points:

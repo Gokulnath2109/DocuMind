@@ -162,6 +162,7 @@ class RetrievalService:
         limit: int,
         min_score: Optional[float],
         filters: Optional[RetrievalFilters],
+        owner_id: Optional[str] = None,
     ) -> list[RetrievedChunk]:
         timer = get_current_timer()
         if timer is not None:
@@ -186,12 +187,14 @@ class RetrievalService:
                     top_k=limit,
                     min_score=min_score,
                     filters=filters,
+                    owner_id=owner_id,
                 )
         return self._qdrant_repository.search_points(
             query_vector=query_embedding.vector,
             top_k=limit,
             min_score=min_score,
             filters=filters,
+            owner_id=owner_id,
         )
 
     def _run_keyword_search(
@@ -199,6 +202,7 @@ class RetrievalService:
         query: str,
         top_k: int,
         filters: Optional[RetrievalFilters],
+        owner_id: Optional[str] = None,
     ) -> list[RetrievedChunk]:
         query_tokens = tokenize_keywords(query)
         original_terms = extract_query_terms(query)
@@ -207,6 +211,7 @@ class RetrievalService:
             query_terms=original_terms or query_tokens,
             limit=candidate_limit,
             filters=filters,
+            owner_id=owner_id,
         )
         if not candidates:
             return []
@@ -231,7 +236,11 @@ class RetrievalService:
         scored.sort(key=lambda c: (c.keyword_score or 0.0, -c.chunk_index), reverse=True)
         return scored[:top_k]
 
-    def search(self, request: RetrievalSearchRequest) -> RetrievalSearchResponse:
+    def search(
+        self,
+        request: RetrievalSearchRequest,
+        owner_id: Optional[str] = None,
+    ) -> RetrievalSearchResponse:
         """Execute read-only semantic, keyword, or hybrid search against Qdrant."""
         cleaned_query = (request.query or "").strip()
         if not cleaned_query:
@@ -276,6 +285,7 @@ class RetrievalService:
                 limit=fetch_k,
                 min_score=effective_min_score,
                 filters=normalized_filters,
+                owner_id=owner_id,
             )
         elif effective_mode == "keyword":
             if timer is not None:
@@ -284,12 +294,14 @@ class RetrievalService:
                         query=cleaned_query,
                         top_k=fetch_k,
                         filters=normalized_filters,
+                        owner_id=owner_id,
                     )
             else:
                 results = self._run_keyword_search(
                     query=cleaned_query,
                     top_k=fetch_k,
                     filters=normalized_filters,
+                    owner_id=owner_id,
                 )
         else:
             candidate_k = min(
@@ -301,6 +313,7 @@ class RetrievalService:
                 limit=candidate_k,
                 min_score=effective_min_score,
                 filters=normalized_filters,
+                owner_id=owner_id,
             )
             if timer is not None:
                 with timer.measure("keyword_retrieval_ms"):
@@ -308,6 +321,7 @@ class RetrievalService:
                         query=cleaned_query,
                         top_k=candidate_k,
                         filters=normalized_filters,
+                        owner_id=owner_id,
                     )
                 with timer.measure("hybrid_fusion_ms"):
                     results = reciprocal_rank_fusion(
@@ -323,6 +337,7 @@ class RetrievalService:
                     query=cleaned_query,
                     top_k=candidate_k,
                     filters=normalized_filters,
+                    owner_id=owner_id,
                 )
                 results = reciprocal_rank_fusion(
                     semantic_results=semantic_results,

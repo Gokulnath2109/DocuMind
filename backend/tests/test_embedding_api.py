@@ -11,6 +11,7 @@ from app.api.routes.documents import get_document_embedding_service
 from app.api.routes.embeddings import get_embedding_service
 from app.core.config import Settings, get_settings
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.repositories.chunk_repository import JsonChunkRepository
 from app.repositories.document_repository import JsonDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
@@ -32,11 +33,22 @@ class _ApiFakeModel:
 def isolated_client(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
     test_settings = Settings(storage_dir=tmp_path / "storage")
     app = create_app()
+    apply_legacy_auth_and_db(app, tmp_path)
 
-    def _service_override() -> EmbeddingService:
+    from fastapi import Depends
+    from sqlalchemy.orm import Session
+    from app.api.dependencies import get_current_user
+    from app.db.models import UserModel
+    from app.db.session import get_db_session
+    from app.repositories.document_repository import SqlAlchemyDocumentRepository
+
+    def _service_override(
+        db: Session = Depends(get_db_session),
+        current_user: UserModel = Depends(get_current_user),
+    ) -> EmbeddingService:
         return EmbeddingService(
             settings=test_settings,
-            document_repository=JsonDocumentRepository(test_settings.metadata_file),
+            document_repository=SqlAlchemyDocumentRepository(db, owner_id=current_user.id),
             chunk_repository=JsonChunkRepository(test_settings.chunks_dir),
             embedding_repository=JsonEmbeddingRepository(test_settings.embeddings_dir),
             model_loader=lambda n, d: _ApiFakeModel(),

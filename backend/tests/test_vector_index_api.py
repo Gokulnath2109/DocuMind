@@ -14,6 +14,7 @@ from app.api.routes.documents import (
 )
 from app.core.config import Settings, get_settings
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.repositories.chunk_repository import JsonChunkRepository
 from app.repositories.document_repository import JsonDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
@@ -44,6 +45,7 @@ class _FakeModel:
 def isolated_client(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
     test_settings = Settings(storage_dir=tmp_path / "storage")
     app = create_app()
+    apply_legacy_auth_and_db(app, tmp_path)
 
     def _qdrant_repo() -> QdrantVectorRepository:
         return QdrantVectorRepository(
@@ -53,28 +55,44 @@ def isolated_client(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
             upsert_batch_size=test_settings.qdrant_upsert_batch_size,
         )
 
-    def _emb_override() -> EmbeddingService:
+    from fastapi import Depends
+    from sqlalchemy.orm import Session
+    from app.api.dependencies import get_current_user
+    from app.db.models import UserModel
+    from app.db.session import get_db_session
+    from app.repositories.document_repository import SqlAlchemyDocumentRepository
+
+    def _emb_override(
+        db: Session = Depends(get_db_session),
+        current_user: UserModel = Depends(get_current_user),
+    ) -> EmbeddingService:
         return EmbeddingService(
             settings=test_settings,
-            document_repository=JsonDocumentRepository(test_settings.metadata_file),
+            document_repository=SqlAlchemyDocumentRepository(db, owner_id=current_user.id),
             chunk_repository=JsonChunkRepository(test_settings.chunks_dir),
             embedding_repository=JsonEmbeddingRepository(test_settings.embeddings_dir),
             model_loader=lambda n, d: _FakeModel(),
         )
 
-    def _idx_override() -> VectorIndexService:
+    def _idx_override(
+        db: Session = Depends(get_db_session),
+        current_user: UserModel = Depends(get_current_user),
+    ) -> VectorIndexService:
         return VectorIndexService(
             settings=test_settings,
-            document_repository=JsonDocumentRepository(test_settings.metadata_file),
+            document_repository=SqlAlchemyDocumentRepository(db, owner_id=current_user.id),
             chunk_repository=JsonChunkRepository(test_settings.chunks_dir),
             embedding_repository=JsonEmbeddingRepository(test_settings.embeddings_dir),
             qdrant_repository=_qdrant_repo(),
         )
 
-    def _doc_override() -> DocumentService:
+    def _doc_override(
+        db: Session = Depends(get_db_session),
+        current_user: UserModel = Depends(get_current_user),
+    ) -> DocumentService:
         return DocumentService(
             storage_service=LocalStorageService(test_settings),
-            repository=JsonDocumentRepository(test_settings.metadata_file),
+            repository=SqlAlchemyDocumentRepository(db, owner_id=current_user.id),
             extraction_repository=JsonExtractionRepository(test_settings.extractions_dir),
             chunk_repository=JsonChunkRepository(test_settings.chunks_dir),
             embedding_repository=JsonEmbeddingRepository(test_settings.embeddings_dir),

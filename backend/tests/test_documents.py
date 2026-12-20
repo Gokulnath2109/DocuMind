@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings, get_settings
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.repositories.document_repository import JsonDocumentRepository
 
 
@@ -43,6 +44,7 @@ def isolated_client(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
     )
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: test_settings
+    apply_legacy_auth_and_db(app, tmp_path)
     with TestClient(app) as client:
         yield client, test_settings
 
@@ -150,6 +152,7 @@ def test_metadata_survives_restart(tmp_path: Path) -> None:
 
     app1 = create_app()
     app1.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app1, tmp_path)
     with TestClient(app1) as client1:
         resp = client1.post(
             "/api/documents/upload",
@@ -161,6 +164,7 @@ def test_metadata_survives_restart(tmp_path: Path) -> None:
     # Simulate fresh app instance + fresh repository reading the same metadata file
     app2 = create_app()
     app2.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app2, tmp_path)
     with TestClient(app2) as client2:
         list_resp = client2.get("/api/documents")
         assert list_resp.status_code == 200
@@ -344,10 +348,18 @@ def test_storage_write_failure_rolls_back_cleanly(
 def test_corrupted_metadata_storage_returns_safe_error(
     isolated_client: tuple[TestClient, Settings],
 ) -> None:
+    from app.api.routes.documents import get_document_service
+    from app.services.document_service import DocumentService
+    from app.services.storage_service import LocalStorageService
+
     client, settings = isolated_client
     settings.metadata_file.parent.mkdir(parents=True, exist_ok=True)
     settings.metadata_file.write_text("{corrupted json", encoding="utf-8")
 
+    client.app.dependency_overrides[get_document_service] = lambda: DocumentService(
+        storage_service=LocalStorageService(settings),
+        repository=JsonDocumentRepository(settings.metadata_file),
+    )
     resp = client.get("/api/documents")
     assert resp.status_code == 500
     payload = resp.json()

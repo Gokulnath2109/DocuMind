@@ -7,8 +7,11 @@ from pathlib import Path
 from typing import List, Optional, Protocol
 
 from fastapi import status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppError
+from app.db.models import ConversationModel
 from app.schemas.conversation import ConversationMetadata
 
 
@@ -101,3 +104,84 @@ class JsonConversationRepository:
                 return False
             self._write_all_unlocked(filtered)
             return True
+
+
+class SqlAlchemyConversationRepository:
+    """PostgreSQL/SQLAlchemy conversation repository scoped by owner_id."""
+
+    def __init__(self, session: Session, owner_id: str) -> None:
+        self._session = session
+        self._owner_id = owner_id
+
+    @staticmethod
+    def _to_schema(model: ConversationModel) -> ConversationMetadata:
+        return ConversationMetadata(
+            conversation_id=model.id,
+            title=model.title,
+            created_at=model.created_at,
+            updated_at=model.updated_at,
+            message_count=model.message_count,
+            last_message_preview=model.last_message_preview,
+        )
+
+    def create(self, conversation: ConversationMetadata) -> ConversationMetadata:
+        model = ConversationModel(
+            id=conversation.conversation_id,
+            owner_id=self._owner_id,
+            title=conversation.title,
+            message_count=conversation.message_count,
+            last_message_preview=conversation.last_message_preview,
+            created_at=conversation.created_at,
+            updated_at=conversation.updated_at,
+        )
+        self._session.add(model)
+        self._session.commit()
+        self._session.refresh(model)
+        return self._to_schema(model)
+
+    def list_all(self) -> List[ConversationMetadata]:
+        stmt = (
+            select(ConversationModel)
+            .where(ConversationModel.owner_id == self._owner_id)
+            .order_by(ConversationModel.updated_at.desc())
+        )
+        rows = self._session.execute(stmt).scalars().all()
+        return [self._to_schema(row) for row in rows]
+
+    def get_by_id(self, conversation_id: str) -> Optional[ConversationMetadata]:
+        stmt = select(ConversationModel).where(
+            ConversationModel.id == conversation_id,
+            ConversationModel.owner_id == self._owner_id,
+        )
+        row = self._session.execute(stmt).scalar_one_or_none()
+        return self._to_schema(row) if row is not None else None
+
+    def update(
+        self, conversation: ConversationMetadata
+    ) -> Optional[ConversationMetadata]:
+        stmt = select(ConversationModel).where(
+            ConversationModel.id == conversation.conversation_id,
+            ConversationModel.owner_id == self._owner_id,
+        )
+        row = self._session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            return None
+        row.title = conversation.title
+        row.message_count = conversation.message_count
+        row.last_message_preview = conversation.last_message_preview
+        row.updated_at = conversation.updated_at
+        self._session.commit()
+        self._session.refresh(row)
+        return self._to_schema(row)
+
+    def delete(self, conversation_id: str) -> bool:
+        stmt = select(ConversationModel).where(
+            ConversationModel.id == conversation_id,
+            ConversationModel.owner_id == self._owner_id,
+        )
+        row = self._session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            return False
+        self._session.delete(row)
+        self._session.commit()
+        return True

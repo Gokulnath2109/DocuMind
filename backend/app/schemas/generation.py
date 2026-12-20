@@ -92,6 +92,7 @@ class GenerationResponse(BaseModel):
     question: str
     answer: str
     status: Literal["completed", "insufficient_context"]
+    context_sufficiency: Literal["sufficient", "partial", "insufficient"] = "sufficient"
     insufficient_context: bool
     warnings: List[str] = Field(default_factory=list)
     sources: List[SourceCitation] = Field(default_factory=list)

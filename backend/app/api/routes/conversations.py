@@ -3,11 +3,15 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_current_user
 from app.api.routes.generation import get_generation_service
 from app.core.config import Settings, get_settings
-from app.repositories.conversation_repository import JsonConversationRepository
-from app.repositories.message_repository import JsonMessageRepository
+from app.db.models import UserModel
+from app.db.session import get_db_session
+from app.repositories.conversation_repository import SqlAlchemyConversationRepository
+from app.repositories.message_repository import SqlAlchemyMessageRepository
 from app.schemas.conversation import (
     ConversationCreateRequest,
     ConversationDetailResponse,
@@ -27,16 +31,19 @@ router = APIRouter(prefix="/conversations", tags=["Conversations"])
 
 def get_conversation_service(
     settings: Settings = Depends(get_settings),
+    current_user: UserModel = Depends(get_current_user),
+    session: Session = Depends(get_db_session),
     generation_service: GenerationService = Depends(get_generation_service),
 ) -> ConversationService:
     """Dependency provider for ConversationService."""
-    conv_dir = settings.conversations_dir
     return ConversationService(
         settings=settings,
-        conversation_repository=JsonConversationRepository(
-            conv_dir / "conversations_metadata.json"
+        conversation_repository=SqlAlchemyConversationRepository(
+            session, owner_id=current_user.id
         ),
-        message_repository=JsonMessageRepository(conv_dir),
+        message_repository=SqlAlchemyMessageRepository(
+            session, owner_id=current_user.id
+        ),
         generation_service=generation_service,
         followup_resolver=FollowupQueryResolver(settings=settings),
         context_manager=ConversationContextManager(),
@@ -118,10 +125,13 @@ async def delete_conversation(
 async def send_message(
     conversation_id: str,
     payload: ConversationMessageRequest,
+    current_user: UserModel = Depends(get_current_user),
     service: ConversationService = Depends(get_conversation_service),
 ) -> ConversationTurnResponse:
     """Resolve follow-up query, retrieve document context, generate answer, and persist turn."""
-    return await service.send_message(conversation_id, payload)
+    return await service.send_message(
+        conversation_id, payload, owner_id=current_user.id
+    )
 
 
 @router.delete(

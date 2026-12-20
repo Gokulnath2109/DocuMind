@@ -155,12 +155,17 @@ class ConversationService:
         return saved or updated
 
     async def send_message(
-        self, conversation_id: str, request: ConversationMessageRequest
+        self,
+        conversation_id: str,
+        request: ConversationMessageRequest,
+        owner_id: Optional[str] = None,
     ) -> ConversationTurnResponse:
         timer = StageTimer()
         token = set_current_timer(timer)
         try:
-            return await self._send_message_timed(conversation_id, request, timer)
+            return await self._send_message_timed(
+                conversation_id, request, timer, owner_id=owner_id
+            )
         finally:
             reset_current_timer(token)
 
@@ -169,6 +174,7 @@ class ConversationService:
         conversation_id: str,
         request: ConversationMessageRequest,
         timer: StageTimer,
+        owner_id: Optional[str] = None,
     ) -> ConversationTurnResponse:
         with timer.measure("history_loading_ms"):
             convo = self._require_conversation(conversation_id)
@@ -220,6 +226,7 @@ class ConversationService:
             gen_req,
             retrieval_query=resolution.resolved_query,
             conversation_history=formatted_history or None,
+            owner_id=owner_id,
         )
 
         user_ts = datetime.now(timezone.utc)

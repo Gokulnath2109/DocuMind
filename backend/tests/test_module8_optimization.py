@@ -19,6 +19,7 @@ from app.core.context_selector import select_context_chunks
 from app.core.deduplicator import deduplicate_chunks
 from app.core.exceptions import AppError
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 from app.repositories.chunk_repository import JsonChunkRepository
 from app.repositories.document_repository import JsonDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
@@ -203,6 +204,12 @@ def test_full_pipeline_and_evaluate_api_endpoint(tmp_path: Path) -> None:
     q_repo = QdrantVectorRepository(client=q_client, collection_name=settings.qdrant_collection_name, vector_size=384)
     q_repo.ensure_collection()
 
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app, tmp_path)
+    from app.api.dependencies import get_current_user
+    owner_id = app.dependency_overrides[get_current_user]().id
+
     doc_id = str(uuid.uuid4())
     c_target = str(uuid.uuid4())
     c_dup1 = str(uuid.uuid4())
@@ -215,6 +222,7 @@ def test_full_pipeline_and_evaluate_api_endpoint(tmp_path: Path) -> None:
                 id=point_id_for_chunk(c_dup1),
                 vector=[0.99, 0.01] + [0.0] * 382,
                 payload={
+                    "owner_id": owner_id,
                     "document_id": doc_id,
                     "chunk_id": c_dup1,
                     "chunk_index": 1,
@@ -229,6 +237,7 @@ def test_full_pipeline_and_evaluate_api_endpoint(tmp_path: Path) -> None:
                 id=point_id_for_chunk(c_dup2),
                 vector=[0.98, 0.02] + [0.0] * 382,
                 payload={
+                    "owner_id": owner_id,
                     "document_id": doc_id,
                     "chunk_id": c_dup2,
                     "chunk_index": 2,
@@ -243,6 +252,7 @@ def test_full_pipeline_and_evaluate_api_endpoint(tmp_path: Path) -> None:
                 id=point_id_for_chunk(c_target),
                 vector=[0.85, 0.52] + [0.0] * 382,
                 payload={
+                    "owner_id": owner_id,
                     "document_id": doc_id,
                     "chunk_id": c_target,
                     "chunk_index": 3,
@@ -256,8 +266,6 @@ def test_full_pipeline_and_evaluate_api_endpoint(tmp_path: Path) -> None:
         ],
     )
 
-    app = create_app()
-    app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_retrieval_service] = lambda: RetrievalService(
         settings=settings,
         embedding_service=emb_svc,

@@ -14,6 +14,7 @@ from pptx import Presentation
 
 from app.core.config import Settings, get_settings
 from app.main import create_app
+from tests.conftest import apply_legacy_auth_and_db
 
 
 def _pdf_bytes(text: str = "Page 1 content") -> bytes:
@@ -61,6 +62,7 @@ def isolated_client(tmp_path: Path) -> Iterator[tuple[TestClient, Settings]]:
     test_settings = Settings(storage_dir=tmp_path / "storage")
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: test_settings
+    apply_legacy_auth_and_db(app, tmp_path)
     with TestClient(app) as client:
         yield client, test_settings
 
@@ -129,6 +131,7 @@ def test_extraction_persists_across_restart_and_cleans_up_on_delete(
 
     app1 = create_app()
     app1.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app1, tmp_path)
     with TestClient(app1) as c1:
         up = c1.post(
             "/api/documents/upload",
@@ -140,6 +143,7 @@ def test_extraction_persists_across_restart_and_cleans_up_on_delete(
     # Simulate backend restart
     app2 = create_app()
     app2.dependency_overrides[get_settings] = lambda: settings
+    apply_legacy_auth_and_db(app2, tmp_path)
     with TestClient(app2) as c2:
         get_ext = c2.get(f"/api/documents/{doc_id}/extraction")
         assert get_ext.status_code == 200

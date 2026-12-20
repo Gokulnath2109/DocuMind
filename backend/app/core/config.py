@@ -84,6 +84,14 @@ class Settings(BaseSettings):
     max_history_tokens: int = 500
     max_history_chars: int = 2000
     followup_rewriting_enabled_default: bool = True
+    database_url: str = "postgresql+psycopg://documind:documind@localhost:5432/documind"
+    jwt_secret_key: str = ""
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 60
+    auth_cookie_name: str = "documind_access_token"
+    auth_csrf_cookie_name: str = "documind_csrf_token"
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: str = "lax"
 
     @property
     def documents_dir(self) -> Path:
@@ -173,6 +181,7 @@ class Settings(BaseSettings):
         "conversation_history_window",
         "max_history_tokens",
         "max_history_chars",
+        "access_token_expire_minutes",
     )
     @classmethod
     def validate_positive_embedding_ints(cls, value: int) -> int:
@@ -180,6 +189,15 @@ class Settings(BaseSettings):
         if value <= 0:
             raise ValueError("Dimensions, batch sizes, and retrieval limits must be > 0.")
         return value
+
+    @field_validator("jwt_algorithm", mode="before")
+    @classmethod
+    def validate_jwt_algorithm(cls, value: str) -> str:
+        """Allow only safe explicit JWT signing algorithms."""
+        normalized = str(value).strip().upper()
+        if normalized not in {"HS256", "HS384", "HS512"}:
+            raise ValueError("jwt_algorithm must be HS256, HS384, or HS512.")
+        return normalized
 
     @field_validator("default_llm_provider", mode="before")
     @classmethod

@@ -1,6 +1,7 @@
 """Context-grounded RAG answer generation service with hallucination controls."""
 
-from typing import Callable, List, Optional
+import re
+from typing import Callable, List, Literal, Optional
 
 from app.core.config import Settings
 from app.llm.base import BaseLLMProvider, LLMGenerationRequest
@@ -42,6 +43,43 @@ def _to_source_citation(
     )
 
 
+_SOURCE_CITE_RE = re.compile(r"\[Source\s+(\d+)\]", re.IGNORECASE)
+
+_CONTRASTIVE_GAP_RE = re.compile(
+    r"(?:^|\n|\.\s+)"
+    r"(?:however|although|yet|unfortunately|note\s+that)\b[^.\n]{0,120}"
+    r"\b(?:documents?|sources?|context|text)\b[^.\n]{0,80}"
+    r"\b(?:do\s+not|does\s+not|don't|doesn't|cannot|can't|lack|lacks|missing|not\s+(?:establish|specify|mention|provide|state|include|rank|determine))",
+    re.IGNORECASE,
+)
+
+_META_LIMITATION_RE = re.compile(
+    r"\b(?:cannot\s+provide\s+a\s+reliable|cannot\s+establish\b[^.\n]{0,80}\bbased\s+on\s+(?:these|the)\s+(?:documents|sources)|"
+    r"the\s+(?:provided\s+)?(?:documents|sources|context)\s+(?:do\s+not|does\s+not)\s+(?:establish|specify|state|rank|determine)\s+(?:which|whether|how|why|what|the))",
+    re.IGNORECASE,
+)
+
+_UNFAMILIAR_REFUSAL_RE = re.compile(
+    r"\b(?:cannot\s+answer|unable\s+to\s+answer|cannot\s+determine|unable\s+to\s+determine|"
+    r"no\s+(?:relevant\s+)?information|not\s+(?:mentioned|stated|found|included|available)\s+in\s+(?:the|these)|"
+    r"outside\s+the\s+(?:provided|given)\s+(?:documents|context|text)|"
+    r"beyond\s+the\s+(?:provided|given)\s+(?:documents|context|text)|"
+    r"(?:documents|sources|context|text)\s+(?:do\s+not|does\s+not|don't|doesn't)\s+(?:contain|provide|mention|cover|address|have))\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_citation_numbers(
+    answer_text: str,
+    valid_source_numbers: Optional[set[int]] = None,
+) -> tuple[set[int], set[int]]:
+    """Return (valid_cited_numbers, invalid_cited_numbers)."""
+    cited = {int(m.group(1)) for m in _SOURCE_CITE_RE.finditer(answer_text)}
+    if valid_source_numbers is None:
+        return cited, set()
+    return cited & valid_source_numbers, cited - valid_source_numbers
+
+
 def _is_insufficient_answer(answer_text: str) -> bool:
     normalized = " ".join(answer_text.lower().split())
     markers = (
@@ -59,7 +97,46 @@ def _is_insufficient_answer(answer_text: str) -> bool:
         "not mentioned in the provided documents",
         "not provided in the context",
     )
-    return any(marker in normalized for marker in markers)
+    if any(marker in normalized for marker in markers):
+        return True
+    valid_cites, _ = _extract_citation_numbers(answer_text)
+    if not valid_cites and _UNFAMILIAR_REFUSAL_RE.search(normalized):
+        return True
+    return False
+
+
+def _classify_context_sufficiency(
+    answer_text: str,
+    valid_source_numbers: Optional[set[int]] = None,
+) -> tuple[Literal["sufficient", "partial", "insufficient"], List[int]]:
+    """Classify an LLM answer using citation validation and structural gap cues.
+
+    Returns (sufficiency_state, invalid_citation_numbers).
+    """
+    normalized = " ".join(answer_text.lower().split())
+    valid_cites, invalid_cites = _extract_citation_numbers(
+        answer_text, valid_source_numbers=valid_source_numbers
+    )
+    has_grounded_opening = normalized.startswith(
+        ("according to the provided documents", "based on the provided documents")
+    )
+    has_valid_citation = bool(valid_cites)
+    has_contrastive_gap = bool(
+        _CONTRASTIVE_GAP_RE.search(answer_text) or _META_LIMITATION_RE.search(normalized)
+    )
+
+    if (has_valid_citation or (has_grounded_opening and not invalid_cites)) and has_contrastive_gap:
+        return "partial", sorted(invalid_cites)
+
+    if not has_valid_citation and (
+        _is_insufficient_answer(answer_text) or bool(_UNFAMILIAR_REFUSAL_RE.search(normalized))
+    ):
+        return "insufficient", sorted(invalid_cites)
+
+    if _is_insufficient_answer(answer_text) and not has_valid_citation:
+        return "insufficient", sorted(invalid_cites)
+
+    return "sufficient", sorted(invalid_cites)
 
 
 class GenerationService:
@@ -80,6 +157,7 @@ class GenerationService:
         request: GenerationRequest,
         retrieval_query: Optional[str] = None,
         conversation_history: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ) -> GenerationResponse:
         """Retrieve relevant context, enforce grounding checks, and generate an answer."""
         provider = self._provider_factory(self._settings, request.provider)
@@ -123,7 +201,13 @@ class GenerationService:
             max_context_chars=request.max_context_chars,
             preserve_document_order=bool(request.preserve_document_order),
         )
-        retrieval_resp = self._retrieval_service.search(retrieval_req)
+        if owner_id is not None:
+            retrieval_resp = self._retrieval_service.search(
+                retrieval_req,
+                owner_id=owner_id,
+            )
+        else:
+            retrieval_resp = self._retrieval_service.search(retrieval_req)
         chunks = retrieval_resp.results
 
         retrieval_meta = RetrievalMetadataSummary(
@@ -150,6 +234,7 @@ class GenerationService:
                 question=request.question,
                 answer=INSUFFICIENT_CONTEXT_ANSWER,
                 status="insufficient_context",
+                context_sufficiency="insufficient",
                 insufficient_context=True,
                 warnings=[
                     "No matching document chunks were retrieved for this question."
@@ -183,6 +268,7 @@ class GenerationService:
                         question=request.question,
                         answer=INSUFFICIENT_CONTEXT_ANSWER,
                         status="insufficient_context",
+                        context_sufficiency="insufficient",
                         insufficient_context=True,
                         warnings=[
                             (
@@ -210,16 +296,30 @@ class GenerationService:
             )
         )
 
-        insufficient = _is_insufficient_answer(llm_response.text)
+        valid_source_nums = {c.source_number for c in citations}
+        context_sufficiency, invalid_cites = _classify_context_sufficiency(
+            llm_response.text,
+            valid_source_numbers=valid_source_nums,
+        )
+        if invalid_cites:
+            warnings.append(
+                f"Answer referenced non-existent source numbers: {invalid_cites}."
+            )
+        insufficient = context_sufficiency == "insufficient"
         if insufficient:
             warnings.append(
                 "The LLM indicated that the retrieved context does not contain sufficient information."
+            )
+        elif context_sufficiency == "partial":
+            warnings.append(
+                "The retrieved context only partially answered the question; missing details were not inferred."
             )
 
         return GenerationResponse(
             question=request.question,
             answer=llm_response.text,
             status="insufficient_context" if insufficient else "completed",
+            context_sufficiency=context_sufficiency,
             insufficient_context=insufficient,
             warnings=warnings,
             sources=citations,

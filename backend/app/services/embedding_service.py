@@ -24,6 +24,8 @@ from app.schemas.embedding import (
 
 _MODEL_CACHE: Dict[Tuple[str, str], Any] = {}
 _MODEL_LOCK = threading.Lock()
+# Serializes CPU-bound model.encode() within a single backend process to prevent thread contention.
+_EMBEDDING_INFERENCE_LOCK = threading.RLock()
 
 
 def get_cached_embedding_model(model_name: str, device: str) -> Any:
@@ -129,12 +131,13 @@ class EmbeddingService:
 
     def _encode_texts(self, model: Any, texts: Sequence[str]) -> List[List[float]]:
         try:
-            raw_vectors = model.encode(
-                list(texts),
-                batch_size=self._settings.embedding_batch_size,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
+            with _EMBEDDING_INFERENCE_LOCK:
+                raw_vectors = model.encode(
+                    list(texts),
+                    batch_size=self._settings.embedding_batch_size,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
         except AppError:
             raise
         except Exception as exc:
@@ -192,26 +195,28 @@ class EmbeddingService:
         now = datetime.now(timezone.utc)
         records: List[EmbeddingRecord] = []
 
-        # Process all batches into memory first; never persist partial results on failure.
-        for start in range(0, len(chunks), batch_size):
-            batch_chunks = chunks[start : start + batch_size]
-            batch_texts = [c.content for c in batch_chunks]
-            vectors = self._encode_texts(model, batch_texts)
+        # Process all batches into memory first under the process-wide inference lock;
+        # never persist partial results on failure.
+        with _EMBEDDING_INFERENCE_LOCK:
+            for start in range(0, len(chunks), batch_size):
+                batch_chunks = chunks[start : start + batch_size]
+                batch_texts = [c.content for c in batch_chunks]
+                vectors = self._encode_texts(model, batch_texts)
 
-            for chunk, vector in zip(batch_chunks, vectors):
-                records.append(
-                    EmbeddingRecord(
-                        chunk_id=chunk.chunk_id,
-                        document_id=normalized_id,
-                        chunk_index=chunk.chunk_index,
-                        model_name=self._settings.embedding_model_name,
-                        dimensions=self._settings.embedding_dimensions,
-                        vector=vector,
-                        content_type=chunk.content_type,
-                        source_metadata=chunk.source_metadata,
-                        created_at=now,
+                for chunk, vector in zip(batch_chunks, vectors):
+                    records.append(
+                        EmbeddingRecord(
+                            chunk_id=chunk.chunk_id,
+                            document_id=normalized_id,
+                            chunk_index=chunk.chunk_index,
+                            model_name=self._settings.embedding_model_name,
+                            dimensions=self._settings.embedding_dimensions,
+                            vector=vector,
+                            content_type=chunk.content_type,
+                            source_metadata=chunk.source_metadata,
+                            created_at=now,
+                        )
                     )
-                )
 
         embedding_set = DocumentEmbeddingSet(
             document_id=normalized_id,
@@ -309,10 +314,10 @@ class EmbeddingService:
         )
 
     def get_chunk_embedding(self, chunk_id: str) -> EmbeddingRecord:
-        """Retrieve a single persisted embedding record by chunk ID."""
+        """Retrieve a single persisted embedding record by chunk ID (scoped by document ownership)."""
         normalized_chunk_id = _validate_uuid(chunk_id, "INVALID_CHUNK_ID", "chunk ID")
         record = self._embedding_repository.get_by_chunk_id(normalized_chunk_id)
-        if record is None:
+        if record is None or self._document_repository.get_by_id(record.document_id) is None:
             raise AppError(
                 code="EMBEDDING_NOT_FOUND",
                 message=f"Embedding for chunk '{normalized_chunk_id}' was not found.",

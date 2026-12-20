@@ -1,7 +1,7 @@
 """Retrieval evaluation metrics (Precision@K, Recall@K, MRR, NDCG@K)."""
 
 import math
-from typing import Dict, List, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set
 
 from fastapi import status
 
@@ -83,7 +83,11 @@ class EvaluationService:
     def __init__(self, retrieval_service: RetrievalService) -> None:
         self._retrieval_service = retrieval_service
 
-    def evaluate(self, request: EvaluationRequest) -> EvaluationResponse:
+    def evaluate(
+        self,
+        request: EvaluationRequest,
+        owner_id: Optional[str] = None,
+    ) -> EvaluationResponse:
         """Execute retrieval for each ground-truth case and aggregate IR metrics."""
         if not request.cases:
             raise AppError(
@@ -126,7 +130,8 @@ class EvaluationService:
                     rerank=request.rerank,
                     select_context=request.select_context,
                     filters=case.filters,
-                )
+                ),
+                owner_id=owner_id,
             )
             effective_mode = search_resp.search_mode
             retrieved_ids = [r.chunk_id for r in search_resp.results]

@@ -114,20 +114,24 @@ class VectorIndexService:
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
 
+            payload_data = {
+                "document_id": normalized_id,
+                "chunk_id": chunk.chunk_id,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+                "content_type": chunk.content_type,
+                "source_metadata": chunk.source_metadata,
+                "model_name": emb.model_name,
+                "dimensions": emb.dimensions,
+            }
+            if record.owner_id is not None:
+                payload_data["owner_id"] = record.owner_id
+
             points.append(
                 PointStruct(
                     id=point_id_for_chunk(chunk.chunk_id),
                     vector=emb.vector,
-                    payload={
-                        "document_id": normalized_id,
-                        "chunk_id": chunk.chunk_id,
-                        "chunk_index": chunk.chunk_index,
-                        "content": chunk.content,
-                        "content_type": chunk.content_type,
-                        "source_metadata": chunk.source_metadata,
-                        "model_name": emb.model_name,
-                        "dimensions": emb.dimensions,
-                    },
+                    payload=payload_data,
                 )
             )
 

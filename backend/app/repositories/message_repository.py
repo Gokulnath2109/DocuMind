@@ -7,8 +7,11 @@ from pathlib import Path
 from typing import List, Protocol
 
 from fastapi import status
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
 
 from app.core.exceptions import AppError
+from app.db.models import ConversationModel, MessageModel
 from app.schemas.conversation import ChatMessage
 
 
@@ -100,3 +103,95 @@ class JsonMessageRepository:
                         message="Failed to delete conversation message file.",
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     ) from exc
+
+
+class SqlAlchemyMessageRepository:
+    """PostgreSQL/SQLAlchemy message repository enforcing conversation ownership."""
+
+    def __init__(self, session: Session, owner_id: str) -> None:
+        self._session = session
+        self._owner_id = owner_id
+
+    @staticmethod
+    def _to_schema(model: MessageModel) -> ChatMessage:
+        return ChatMessage(
+            message_id=model.id,
+            conversation_id=model.conversation_id,
+            role=model.role,  # type: ignore[arg-type]
+            content=model.content,
+            created_at=model.created_at,
+            rewritten_query=model.rewritten_query,
+            sources=model.sources_json or [],
+            insufficient_context=model.insufficient_context,
+            warnings=model.warnings_json or [],
+            provider=model.provider,
+            model=model.model,
+            retrieval_metadata=model.retrieval_metadata_json,
+            generation_metadata=model.generation_metadata_json,
+        )
+
+    def _verify_owner(self, conversation_id: str) -> bool:
+        stmt = select(ConversationModel.id).where(
+            ConversationModel.id == conversation_id,
+            ConversationModel.owner_id == self._owner_id,
+        )
+        return self._session.execute(stmt).scalar_one_or_none() is not None
+
+    def list_messages(self, conversation_id: str) -> List[ChatMessage]:
+        if not self._verify_owner(conversation_id):
+            return []
+        stmt = (
+            select(MessageModel)
+            .where(MessageModel.conversation_id == conversation_id)
+            .order_by(MessageModel.created_at.asc())
+        )
+        rows = self._session.execute(stmt).scalars().all()
+        return [self._to_schema(row) for row in rows]
+
+    def append_messages(
+        self, conversation_id: str, new_messages: List[ChatMessage]
+    ) -> List[ChatMessage]:
+        if not self._verify_owner(conversation_id):
+            raise AppError(
+                code="CONVERSATION_NOT_FOUND",
+                message=f"Conversation '{conversation_id}' was not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        for msg in new_messages:
+            model = MessageModel(
+                id=msg.message_id,
+                conversation_id=conversation_id,
+                role=msg.role,
+                content=msg.content,
+                rewritten_query=msg.rewritten_query,
+                sources_json=[s.model_dump(mode="json") for s in msg.sources],
+                insufficient_context=msg.insufficient_context,
+                warnings_json=list(msg.warnings),
+                provider=msg.provider,
+                model=msg.model,
+                retrieval_metadata_json=(
+                    msg.retrieval_metadata.model_dump(mode="json")
+                    if msg.retrieval_metadata
+                    else None
+                ),
+                generation_metadata_json=(
+                    msg.generation_metadata.model_dump(mode="json")
+                    if msg.generation_metadata
+                    else None
+                ),
+                created_at=msg.created_at,
+            )
+            self._session.add(model)
+        self._session.commit()
+        return self.list_messages(conversation_id)
+
+    def clear_messages(self, conversation_id: str) -> None:
+        if not self._verify_owner(conversation_id):
+            return
+        self._session.execute(
+            delete(MessageModel).where(MessageModel.conversation_id == conversation_id)
+        )
+        self._session.commit()
+
+    def delete_messages_file(self, conversation_id: str) -> None:
+        self.clear_messages(conversation_id)
