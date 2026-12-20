@@ -38,6 +38,12 @@ export function useConversations() {
     }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      stopGeneration();
+    };
+  }, [stopGeneration]);
+
   const refreshConversations = useCallback(async () => {
     setListLoading(true);
     try {
@@ -333,6 +339,11 @@ export function useConversations() {
             )
           );
         }
+        const restoreKey = targetConvoId || initialDraftKey;
+        setDraftsByConversationId((prev) => {
+          if (prev[restoreKey]) return prev;
+          return { ...prev, [restoreKey]: question };
+        });
         setError(err.message || 'Failed to generate response.');
         return false;
       } finally {

@@ -1,6 +1,7 @@
 """Conversational RAG orchestration and conversation management service."""
 
 import json
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
@@ -28,6 +29,8 @@ from app.schemas.conversation import (
     ConversationTurnResponse,
 )
 from app.schemas.generation import GenerationRequest
+
+logger = logging.getLogger(__name__)
 from app.services.conversation_context_manager import ConversationContextManager
 from app.services.followup_query_resolver import FollowupQueryResolver
 from app.services.generation_service import GenerationService
@@ -488,6 +491,7 @@ class ConversationService:
         except AppError as exc:
             yield _sse("error", {"code": exc.code, "message": exc.message})
         except Exception:
+            logger.exception("Unexpected error during SSE stream generation")
             yield _sse(
                 "error",
                 {
