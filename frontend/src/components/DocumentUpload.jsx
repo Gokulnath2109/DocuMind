@@ -85,50 +85,42 @@ export function DocumentUpload({
             : 'Drag and drop a document here, or select a file from your computer.'}
         </p>
 
-        <button
-          type="button"
-          className="btn-primary"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={uploading}
-        >
-          {uploading
-            ? uploadProgress >= 100
-              ? processingStage
-                ? `${processingStage}...`
-                : 'Processing...'
-              : `Uploading (${uploadProgress}%)`
-            : 'Select File'}
-        </button>
+        <div className="dropzone__actions">
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading}
+          >
+            {uploading
+              ? uploadProgress >= 100
+                ? processingStage
+                  ? `${processingStage}...`
+                  : 'Processing...'
+                : `Uploading (${uploadProgress}%)`
+              : 'Select File'}
+          </button>
+
+          {uploading && onCancelUpload && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={onCancelUpload}
+            >
+              Cancel Upload
+            </button>
+          )}
+        </div>
 
         {uploading && uploadProgress < 100 && (
           <div className="progress-track" role="progressbar" aria-valuenow={uploadProgress} aria-valuemin={0} aria-valuemax={100}>
             <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
           </div>
         )}
-
-        {uploading && onCancelUpload && (
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            onClick={onCancelUpload}
-            style={{ marginTop: '0.75rem' }}
-          >
-            Cancel Upload
-          </button>
-        )}
       </div>
 
       {uploadCancelledMessage && (
-        <div
-          className="feedback feedback--error"
-          role="status"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-          }}
-        >
+        <div className="feedback--cancel" role="status">
           <span>{uploadCancelledMessage}</span>
           {onDismissCancelled && (
             <button

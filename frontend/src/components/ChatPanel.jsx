@@ -36,13 +36,16 @@ export function ChatPanel({
   detailLoading,
   sending,
   error,
+  defaultPrefs,
+  showSourcesRail = true,
+  onToggleSourcesRail,
   onSendMessage,
   onStopGeneration,
   onClearMessages,
 }) {
-  const [searchMode, setSearchMode] = useState('hybrid');
-  const [provider, setProvider] = useState('');
-  const [rerank, setRerank] = useState(true);
+  const [searchMode, setSearchMode] = useState(defaultPrefs?.searchMode || 'hybrid');
+  const [provider, setProvider] = useState(defaultPrefs?.provider ?? '');
+  const [rerank, setRerank] = useState(defaultPrefs?.rerank ?? true);
   const [expandedSources, setExpandedSources] = useState({});
   const [citationNotice, setCitationNotice] = useState(null);
   const messagesEndRef = useRef(null);
@@ -183,6 +186,16 @@ export function ChatPanel({
             />
             <span>Rerank</span>
           </label>
+
+          {onToggleSourcesRail && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              onClick={onToggleSourcesRail}
+            >
+              {showSourcesRail ? 'Hide Sources' : 'Show Sources'}
+            </button>
+          )}
 
           {conversation && messages.length > 0 && (
             <button

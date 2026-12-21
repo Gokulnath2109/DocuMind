@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AppShell } from '../components/AppShell';
 import { AuthPage } from '../components/AuthPage';
 import { BackendStatusBadge } from '../components/BackendStatusBadge';
 import { ChatPanel } from '../components/ChatPanel';
@@ -8,13 +9,74 @@ import { DocumentDetailsModal } from '../components/DocumentDetailsModal';
 import { DocumentList } from '../components/DocumentList';
 import { DocumentUpload } from '../components/DocumentUpload';
 import { EvaluationView } from '../components/EvaluationView';
+import { SettingsView } from '../components/SettingsView';
 import { useAuth } from '../hooks/useAuth';
 import { useBackendHealth } from '../hooks/useBackendHealth';
 import { useConversations } from '../hooks/useConversations';
 import { useDocuments } from '../hooks/useDocuments';
 
-function AuthenticatedWorkspace({ user, onLogout }) {
+const CHAT_PREFS_STORAGE_KEY = 'documind_chat_prefs';
+const DEFAULT_CHAT_PREFS = {
+  searchMode: 'hybrid',
+  provider: '',
+  rerank: true,
+};
+
+function loadChatPrefs() {
+  try {
+    const raw = window.localStorage.getItem(CHAT_PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_CHAT_PREFS;
+    const parsed = JSON.parse(raw);
+    return {
+      searchMode: parsed.searchMode || 'hybrid',
+      provider: parsed.provider ?? '',
+      rerank: typeof parsed.rerank === 'boolean' ? parsed.rerank : true,
+    };
+  } catch {
+    return DEFAULT_CHAT_PREFS;
+  }
+}
+
+const PAGE_META = {
+  dashboard: {
+    title: 'Command Dashboard',
+    description:
+      'Monitor document indexing, launch grounded research threads, and inspect retrieval quality.',
+  },
+  documents: {
+    title: 'Knowledge Base & Ingestion',
+    description:
+      'Upload PDF, DOCX, PPTX, XLSX, and TXT files into your isolated vector workspace.',
+  },
+  chat: {
+    title: 'AI Research Assistant',
+    description:
+      'Multi-turn conversational RAG with hybrid retrieval, reranking, and page-level citations.',
+  },
+  evaluation: {
+    title: 'RAG Evaluation & Benchmarks',
+    description:
+      'Measure Precision@K, Recall@K, MRR, Faithfulness, and Answer Relevancy.',
+  },
+  settings: {
+    title: 'Workspace Settings',
+    description:
+      'Manage your account profile, default RAG retrieval preferences, and system health.',
+  },
+};
+
+function AuthenticatedWorkspace({
+  user,
+  onLogout,
+  healthStatus,
+  health,
+  healthError,
+  onRefreshHealth,
+}) {
   const [activeTab, setActiveTab] = useState('dashboard');
+  const [chatPrefs, setChatPrefs] = useState(loadChatPrefs);
+  const [showSourcesRail, setShowSourcesRail] = useState(true);
+
   const {
     documents,
     loading,
@@ -60,6 +122,18 @@ function AuthenticatedWorkspace({ user, onLogout }) {
     stopGeneration,
   } = useConversations();
 
+  const handleSaveChatPrefs = (nextPrefs) => {
+    setChatPrefs(nextPrefs);
+    try {
+      window.localStorage.setItem(
+        CHAT_PREFS_STORAGE_KEY,
+        JSON.stringify(nextPrefs)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
   const handleOpenConversationFromDashboard = async (conversationId) => {
     setActiveTab('chat');
     await selectConversation(conversationId);
@@ -70,54 +144,60 @@ function AuthenticatedWorkspace({ user, onLogout }) {
     await createConversation();
   };
 
-  return (
-    <>
-      <div className="workspace-bar">
-        <div className="workspace-user">
-          <span className="workspace-user__name">{user.name}</span>
-          <span className="workspace-user__email">{user.email}</span>
-        </div>
-        <div className="workspace-bar__actions">
-          <nav className="tab-nav" aria-label="Workspace views">
-            <button
-              type="button"
-              className={`tab-nav__btn ${activeTab === 'dashboard' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('dashboard')}
-            >
-              Dashboard
-            </button>
-            <button
-              type="button"
-              className={`tab-nav__btn ${activeTab === 'chat' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('chat')}
-            >
-              Conversational RAG
-            </button>
-            <button
-              type="button"
-              className={`tab-nav__btn ${activeTab === 'documents' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('documents')}
-            >
-              Documents ({documents.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-nav__btn ${activeTab === 'evaluation' ? 'is-active' : ''}`}
-              onClick={() => setActiveTab('evaluation')}
-            >
-              Evaluation
-            </button>
-          </nav>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            onClick={onLogout}
-          >
-            Logout
-          </button>
-        </div>
-      </div>
+  const handleAskSuggestedQuestion = async (questionText) => {
+    setActiveTab('chat');
+    if (!activeConversation) {
+      await createConversation();
+    }
+    setDraft(questionText);
+  };
 
+  const latestAssistantWithCitations = [...messages]
+    .reverse()
+    .find(
+      (m) =>
+        m.role === 'assistant' &&
+        Array.isArray(m.citations) &&
+        m.citations.length > 0
+    );
+  const activeCitations = latestAssistantWithCitations?.citations || [];
+
+  const meta = PAGE_META[activeTab] || PAGE_META.dashboard;
+
+  const headerActions = (
+    <div className="dashboard-hero__actions">
+      <button
+        type="button"
+        className="btn btn--secondary btn--sm"
+        onClick={() => setActiveTab('documents')}
+      >
+        Upload Document
+      </button>
+      <button
+        type="button"
+        className="btn btn--primary btn--sm"
+        onClick={handleCreateConversationFromDashboard}
+      >
+        + New Chat
+      </button>
+    </div>
+  );
+
+  return (
+    <AppShell
+      user={user}
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+      pageTitle={meta.title}
+      pageDescription={meta.description}
+      headerActions={headerActions}
+      backendStatus={healthStatus}
+      counts={{
+        documents: documents.length,
+        conversations: conversations.length,
+      }}
+      onLogout={onLogout}
+    >
       {activeTab === 'dashboard' ? (
         <DashboardView
           documents={documents}
@@ -132,11 +212,17 @@ function AuthenticatedWorkspace({ user, onLogout }) {
           onSelectDocument={selectDocument}
           onSelectConversation={handleOpenConversationFromDashboard}
           onCreateConversation={handleCreateConversationFromDashboard}
+          onAskSuggestedQuestion={handleAskSuggestedQuestion}
         />
       ) : activeTab === 'chat' ? (
-        <div className="chat-layout">
+        <div
+          className={`chat-layout ${
+            showSourcesRail ? 'chat-layout--with-sources' : ''
+          }`}
+        >
           <ConversationSidebar
             conversations={conversations}
+            documents={documents}
             activeConversationId={activeConversation?.conversation_id}
             loading={listLoading}
             deletingId={deletingConvoId}
@@ -154,13 +240,72 @@ function AuthenticatedWorkspace({ user, onLogout }) {
             detailLoading={detailLoading}
             sending={sending}
             error={chatError}
+            defaultPrefs={chatPrefs}
+            showSourcesRail={showSourcesRail}
+            onToggleSourcesRail={() => setShowSourcesRail((prev) => !prev)}
             onSendMessage={sendMessage}
             onStopGeneration={stopGeneration}
             onClearMessages={clearMessages}
           />
+          {showSourcesRail && (
+            <aside className="chat-sources-rail" aria-label="Retrieved Context">
+              <div className="chat-sidebar__header">
+                <h2 className="chat-sidebar__title">Retrieved Context</h2>
+                <span className="chat-sidebar__count">
+                  {activeCitations.length}
+                </span>
+              </div>
+              <div className="chat-sources-rail__body">
+                {activeCitations.length === 0 ? (
+                  <p className="chat-sidebar__empty">
+                    Ask a question to inspect retrieved document chunks and page
+                    citations here.
+                  </p>
+                ) : (
+                  activeCitations.map((cite) => (
+                    <div
+                      key={`${cite.source_number}-${cite.chunk_id}`}
+                      className="chat-citations__item"
+                    >
+                      <div className="chat-citations__header">
+                        <strong>[{cite.source_number}]</strong>
+                        <span>{cite.document_name || 'Document'}</span>
+                        {cite.page_number != null && (
+                          <span className="chat-badge">
+                            p. {cite.page_number}
+                          </span>
+                        )}
+                        {typeof cite.similarity_score === 'number' && (
+                          <span className="chat-badge chat-badge--info">
+                            {cite.similarity_score.toFixed(3)}
+                          </span>
+                        )}
+                      </div>
+                      {cite.content_preview && (
+                        <p className="chat-citations__preview">
+                          {cite.content_preview}
+                        </p>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </aside>
+          )}
         </div>
       ) : activeTab === 'evaluation' ? (
         <EvaluationView />
+      ) : activeTab === 'settings' ? (
+        <SettingsView
+          user={user}
+          healthStatus={healthStatus}
+          health={health}
+          healthError={healthError}
+          onRefreshHealth={onRefreshHealth}
+          chatPrefs={chatPrefs}
+          onSaveChatPrefs={handleSaveChatPrefs}
+          onLogout={onLogout}
+        />
       ) : (
         <>
           <DocumentUpload
@@ -194,7 +339,7 @@ function AuthenticatedWorkspace({ user, onLogout }) {
         document={selectedDocument}
         onClose={clearSelectedDocument}
       />
-    </>
+    </AppShell>
   );
 }
 
@@ -212,12 +357,25 @@ export function LandingPage() {
     clearAuthFeedback,
   } = useAuth();
 
+  if (user) {
+    return (
+      <AuthenticatedWorkspace
+        user={user}
+        onLogout={logout}
+        healthStatus={status}
+        health={health}
+        healthError={error}
+        onRefreshHealth={refresh}
+      />
+    );
+  }
+
   return (
     <main className="landing">
-      <div className="landing__container landing__container--wide">
+      <div className="landing__container">
         <header className="landing__header">
           <span className="landing__eyebrow">DocuMind · Multi-User RAG</span>
-          <h1 className="landing__title">RAG Document Intelligence System</h1>
+          <h1 className="landing__title">Document Intelligence Workspace</h1>
           <p className="landing__subtitle">
             Upload documents, ask multi-turn grounded questions, and inspect
             traceable source citations.
@@ -234,8 +392,6 @@ export function LandingPage() {
 
           {checking ? (
             <div className="status-card">Checking authentication session...</div>
-          ) : user ? (
-            <AuthenticatedWorkspace user={user} onLogout={logout} />
           ) : (
             <AuthPage
               loading={authLoading}

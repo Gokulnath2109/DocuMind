@@ -2,6 +2,7 @@ import { useState } from 'react';
 
 export function ConversationSidebar({
   conversations,
+  documents = [],
   activeConversationId,
   loading,
   deletingId,
@@ -12,6 +13,20 @@ export function ConversationSidebar({
 }) {
   const [editingId, setEditingId] = useState(null);
   const [draftTitle, setDraftTitle] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredConversations = normalizedQuery
+    ? conversations.filter(
+        (c) =>
+          (c.title || '').toLowerCase().includes(normalizedQuery) ||
+          (c.last_message_preview || '').toLowerCase().includes(normalizedQuery)
+      )
+    : conversations;
+
+  const indexedDocs = documents
+    .filter((doc) => doc.processing_status === 'indexed')
+    .slice(0, 6);
 
   const startRename = (event, convo) => {
     event.stopPropagation();
@@ -51,15 +66,28 @@ export function ConversationSidebar({
         </button>
       </div>
 
+      <div className="chat-sidebar__search">
+        <input
+          type="search"
+          className="input"
+          placeholder="Search threads..."
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          aria-label="Search conversations"
+        />
+      </div>
+
       {loading && conversations.length === 0 ? (
         <p className="chat-sidebar__empty">Loading conversations...</p>
-      ) : conversations.length === 0 ? (
+      ) : filteredConversations.length === 0 ? (
         <p className="chat-sidebar__empty">
-          No conversations yet. Start a new chat or ask a question.
+          {normalizedQuery
+            ? 'No matching conversations.'
+            : 'No conversations yet. Start a new chat or ask a question.'}
         </p>
       ) : (
         <ul className="chat-sidebar__list">
-          {conversations.map((convo) => {
+          {filteredConversations.map((convo) => {
             const isActive = convo.conversation_id === activeConversationId;
             const isEditing = editingId === convo.conversation_id;
             const isDeleting = deletingId === convo.conversation_id;
@@ -137,6 +165,18 @@ export function ConversationSidebar({
             );
           })}
         </ul>
+      )}
+
+      {indexedDocs.length > 0 && (
+        <div className="chat-sidebar__docs" aria-label="Indexed Documents">
+          <p className="chat-sidebar__docs-title">Indexed Sources ({indexedDocs.length})</p>
+          {indexedDocs.map((doc) => (
+            <div key={doc.document_id} className="chat-sidebar__doc-pill" title={doc.original_filename}>
+              <span className="dashboard-item__title">{doc.original_filename}</span>
+              <span className="status-pill status-pill--indexed">ready</span>
+            </div>
+          ))}
+        </div>
       )}
     </aside>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { evaluationService } from '../services/evaluationService';
 import { formatTimestamp } from '../utils/formatters';
 
@@ -13,6 +13,8 @@ export function EvaluationView() {
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState(null);
+  const reportRef = useRef(null);
+  reportRef.current = report;
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -20,7 +22,7 @@ export function EvaluationView() {
     try {
       const items = await evaluationService.listHistory();
       setHistory(items || []);
-      if (items && items.length > 0 && !report) {
+      if (items && items.length > 0 && !reportRef.current) {
         const latest = await evaluationService.getReport(items[0].evaluation_id);
         setReport(latest);
       }
@@ -29,7 +31,7 @@ export function EvaluationView() {
     } finally {
       setLoading(false);
     }
-  }, [report]);
+  }, []);
 
   useEffect(() => {
     loadHistory();
@@ -69,7 +71,7 @@ export function EvaluationView() {
 
   return (
     <div className="dashboard">
-      <section className="panel dashboard-hero" aria-label="RAG Evaluation">
+      <section className="panel panel--illuminated dashboard-hero" aria-label="RAG Evaluation">
         <div>
           <h2 className="panel__title">RAG Evaluation & Benchmarks</h2>
           <p className="dashboard-hero__subtitle">
@@ -107,13 +109,13 @@ export function EvaluationView() {
           <section className="stat-grid" aria-label="Evaluation Summary">
             <div className="stat-card">
               <span className="stat-card__label">Precision@5 (Chunk)</span>
-              <strong className="stat-card__value">
+              <strong className="stat-card__value stat-card__value--cyan">
                 {pct(report.retrieval?.aggregate_by_k?.[5]?.chunk_precision)}
               </strong>
             </div>
             <div className="stat-card">
               <span className="stat-card__label">Recall@5 (Chunk)</span>
-              <strong className="stat-card__value">
+              <strong className="stat-card__value stat-card__value--violet">
                 {pct(report.retrieval?.aggregate_by_k?.[5]?.chunk_recall)}
               </strong>
             </div>
