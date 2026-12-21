@@ -253,7 +253,8 @@ class GenerationService:
         semantic_scores = [
             chunk.similarity_score
             for chunk in chunks
-            if (chunk.retrieval_sources and "semantic" in chunk.retrieval_sources)
+            if retrieval_resp.search_mode == "semantic"
+            or (chunk.retrieval_sources and "semantic" in chunk.retrieval_sources)
             or chunk.similarity_score != 0.0
         ]
         warnings: List[str] = []
@@ -311,6 +312,25 @@ class GenerationService:
             warnings.append(
                 "The LLM indicated that the retrieved context does not contain sufficient information."
             )
+            return GenerationResponse(
+                question=request.question,
+                answer=INSUFFICIENT_CONTEXT_ANSWER,
+                status="insufficient_context",
+                context_sufficiency="insufficient",
+                insufficient_context=True,
+                warnings=warnings,
+                sources=[],
+                retrieval_metadata=retrieval_meta,
+                generation_metadata=GenerationMetadataSummary(
+                    provider=llm_response.provider,
+                    model=llm_response.model,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    finish_reason=llm_response.finish_reason,
+                    usage=llm_response.usage,
+                    context_sufficiency="insufficient",
+                ),
+            )
         elif context_sufficiency == "partial":
             warnings.append(
                 "The retrieved context only partially answered the question; missing details were not inferred."
@@ -319,7 +339,7 @@ class GenerationService:
         return GenerationResponse(
             question=request.question,
             answer=llm_response.text,
-            status="insufficient_context" if insufficient else "completed",
+            status="completed",
             context_sufficiency=context_sufficiency,
             insufficient_context=insufficient,
             warnings=warnings,
@@ -449,7 +469,8 @@ class GenerationService:
         semantic_scores = [
             chunk.similarity_score
             for chunk in chunks
-            if (chunk.retrieval_sources and "semantic" in chunk.retrieval_sources)
+            if retrieval_resp.search_mode == "semantic"
+            or (chunk.retrieval_sources and "semantic" in chunk.retrieval_sources)
             or chunk.similarity_score != 0.0
         ]
         warnings: List[str] = []
@@ -547,12 +568,12 @@ class GenerationService:
             "type": "complete",
             "response": GenerationResponse(
                 question=request.question,
-                answer=full_text,
+                answer=INSUFFICIENT_CONTEXT_ANSWER if insufficient else full_text,
                 status="insufficient_context" if insufficient else "completed",
                 context_sufficiency=context_sufficiency,
                 insufficient_context=insufficient,
                 warnings=warnings,
-                sources=citations,
+                sources=[] if insufficient else citations,
                 retrieval_metadata=retrieval_meta,
                 generation_metadata=GenerationMetadataSummary(
                     provider=provider.provider_name,

@@ -64,8 +64,10 @@ class FollowupQueryResolver:
             return False
         if _FOLLOWUP_PATTERNS.search(cleaned):
             return True
-        # Short elliptical follow-ups (e.g. "Why?", "Limitations?", "And accuracy?")
-        return len(cleaned.split()) <= 4
+        words = cleaned.split()
+        # Only short 1-2 word elliptical fragments (e.g. "Why?", "Limitations?") need history rewriting.
+        # Self-contained 3-4 word questions like "Define Python variables" should not be contaminated.
+        return len(words) <= 2
 
     async def resolve(
         self,

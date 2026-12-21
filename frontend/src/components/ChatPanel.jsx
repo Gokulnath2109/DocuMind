@@ -31,6 +31,7 @@ function formatCitationLocation(meta) {
 export function ChatPanel({
   conversation,
   messages,
+  documents = [],
   draft = '',
   onDraftChange,
   detailLoading,
@@ -46,6 +47,7 @@ export function ChatPanel({
   const [searchMode, setSearchMode] = useState(defaultPrefs?.searchMode || 'hybrid');
   const [provider, setProvider] = useState(defaultPrefs?.provider ?? '');
   const [rerank, setRerank] = useState(defaultPrefs?.rerank ?? true);
+  const [selectedDocumentId, setSelectedDocumentId] = useState('');
   const [expandedSources, setExpandedSources] = useState({});
   const [citationNotice, setCitationNotice] = useState(null);
   const messagesEndRef = useRef(null);
@@ -58,6 +60,10 @@ export function ChatPanel({
     setExpandedSources((prev) => ({ ...prev, [messageId]: !prev[messageId] }));
   };
 
+  const indexedDocuments = documents.filter(
+    (doc) => doc.processing_status === 'indexed'
+  );
+
   const submitQuestion = async () => {
     if (!draft.trim() || sending) return;
     await onSendMessage(draft, {
@@ -65,6 +71,7 @@ export function ChatPanel({
       provider: provider || null,
       rerank,
       select_context: true,
+      filters: selectedDocumentId ? { document_id: selectedDocumentId } : null,
     });
   };
 
@@ -153,6 +160,21 @@ export function ChatPanel({
         </div>
 
         <div className="chat-main__controls">
+          <select
+            aria-label="Document scope"
+            className="chat-select"
+            value={selectedDocumentId}
+            onChange={(e) => setSelectedDocumentId(e.target.value)}
+            disabled={sending}
+          >
+            <option value="">All Documents</option>
+            {indexedDocuments.map((doc) => (
+              <option key={doc.document_id} value={doc.document_id}>
+                {doc.original_filename}
+              </option>
+            ))}
+          </select>
+
           <select
             aria-label="Search mode"
             className="chat-select"

@@ -6,6 +6,7 @@ from typing import Optional
 
 from fastapi import status
 
+from app.core.boilerplate import is_boilerplate_chunk, query_targets_boilerplate
 from app.core.config import Settings
 from app.core.context_selector import select_context_chunks
 from app.core.deduplicator import deduplicate_chunks
@@ -273,7 +274,7 @@ class RetrievalService:
 
         # Fetch extra candidates if post-processing (dedup/rerank) may filter or reorder.
         fetch_k = (
-            min(self._settings.max_top_k, max(effective_top_k * 2, effective_top_k + 5))
+            min(self._settings.max_top_k, max(effective_top_k * 4, 20))
             if (use_dedup or use_rerank)
             else effective_top_k
         )
@@ -362,22 +363,95 @@ class RetrievalService:
                     near_duplicate_threshold=self._settings.near_duplicate_threshold,
                 )
 
+        # Downrank structural boilerplate (TOC, index, title/copyright pages) unless explicitly queried.
+        penalize_boilerplate = not query_targets_boilerplate(cleaned_query)
+        if penalize_boilerplate and results:
+            adjusted: list[RetrievedChunk] = []
+            for chunk in results:
+                if is_boilerplate_chunk(chunk.content, chunk.source_metadata):
+                    adjusted.append(
+                        chunk.model_copy(
+                            update={
+                                "similarity_score": round(max(-1.0, chunk.similarity_score - 0.25), 6),
+                                "rrf_score": round(chunk.rrf_score * 0.2, 6)
+                                if chunk.rrf_score is not None
+                                else None,
+                            }
+                        )
+                    )
+                else:
+                    adjusted.append(chunk)
+            if effective_mode == "semantic":
+                adjusted.sort(key=lambda c: c.similarity_score, reverse=True)
+            elif effective_mode == "hybrid":
+                adjusted.sort(key=lambda c: (c.rrf_score or 0.0, c.similarity_score), reverse=True)
+            results = adjusted
+
         if use_rerank and results:
             if timer is not None:
                 with timer.measure("reranking_ms"):
                     results = self._reranker.rerank(
                         query=cleaned_query,
                         chunks=results,
-                        top_n=effective_top_k,
+                        top_n=None,
                     )
             else:
                 results = self._reranker.rerank(
                     query=cleaned_query,
                     chunks=results,
-                    top_n=effective_top_k,
+                    top_n=None,
                 )
+            if penalize_boilerplate:
+                rerank_adjusted: list[RetrievedChunk] = []
+                for chunk in results:
+                    if (
+                        chunk.rerank_score is not None
+                        and is_boilerplate_chunk(chunk.content, chunk.source_metadata)
+                    ):
+                        rerank_adjusted.append(
+                            chunk.model_copy(
+                                update={"rerank_score": round(chunk.rerank_score - 6.0, 6)}
+                            )
+                        )
+                    else:
+                        rerank_adjusted.append(chunk)
+                rerank_adjusted.sort(
+                    key=lambda c: c.rerank_score if c.rerank_score is not None else -math.inf,
+                    reverse=True,
+                )
+                results = rerank_adjusted[:effective_top_k]
+            else:
+                results = results[:effective_top_k]
         else:
             results = results[:effective_top_k]
+
+        # Enforce explicit document_id isolation invariant across all retrieval stages.
+        if normalized_filters and normalized_filters.document_id:
+            target_doc_id = normalized_filters.document_id
+            results = [c for c in results if c.document_id == target_doc_id]
+
+        # When preserve_document_order is enabled with context selection, include immediate
+        # next-chunk neighbor of the top hit if budget allows (for concepts split across pages).
+        if (
+            use_context
+            and request.preserve_document_order
+            and results
+            and hasattr(self._qdrant_repository, "get_chunks_by_indices")
+        ):
+            top_hit = results[0]
+            existing_ids = {c.chunk_id for c in results}
+            neighbor_indices = [
+                idx for idx in (top_hit.chunk_index - 1, top_hit.chunk_index + 1) if idx >= 1
+            ]
+            neighbors = self._qdrant_repository.get_chunks_by_indices(
+                top_hit.document_id,
+                neighbor_indices,
+                owner_id=owner_id,
+            )
+            for nb in neighbors:
+                if nb.chunk_id not in existing_ids:
+                    results.append(nb)
+                    existing_ids.add(nb.chunk_id)
 
         total_tokens: Optional[int] = None
         if use_context:

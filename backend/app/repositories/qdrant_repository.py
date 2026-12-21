@@ -16,6 +16,7 @@ from qdrant_client.models import (
     FilterSelector,
     MatchText,
     MatchValue,
+    MatchAny,
     PayloadSchemaType,
     PointIdsList,
     PointStruct,
@@ -534,10 +535,15 @@ class QdrantVectorRepository:
             if not query_terms:
                 return []
 
+            # Prefer substantive terms (>=2 chars) in MatchText pre-filter when available,
+            # so 1-char variables like "n" do not flood the scroll window with unrelated chunks.
+            substantive_terms = [t for t in query_terms if len(t) >= 2]
+            prefilter_terms = substantive_terms if substantive_terms else list(query_terms)
+
             # Include original casing + case variants because Qdrant local-mode MatchText is case-sensitive.
             text_conditions: List[FieldCondition] = []
             seen_variants: set[str] = set()
-            for term in query_terms[:10]:
+            for term in prefilter_terms[:10]:
                 for variant in (term, term.lower(), term.capitalize(), term.upper()):
                     if variant and variant not in seen_variants:
                         seen_variants.add(variant)
@@ -550,14 +556,27 @@ class QdrantVectorRepository:
             must_conditions.append(Filter(should=text_conditions))
             scroll_filter = Filter(must=must_conditions)
 
+            # Paginate scroll up to a safe scan cap so storage-order cutoffs do not miss top BM25 matches.
+            max_scan = max(limit * 10, 1000)
+            page_size = min(250, max_scan)
+            collected_points: List[Any] = []
+            next_offset: Any = None
             try:
-                points, _ = self._client.scroll(
-                    collection_name=self._collection_name,
-                    scroll_filter=scroll_filter,
-                    limit=limit,
-                    with_payload=True,
-                    with_vectors=False,
-                )
+                while len(collected_points) < max_scan:
+                    batch_limit = min(page_size, max_scan - len(collected_points))
+                    batch, next_offset = self._client.scroll(
+                        collection_name=self._collection_name,
+                        scroll_filter=scroll_filter,
+                        limit=batch_limit,
+                        offset=next_offset,
+                        with_payload=True,
+                        with_vectors=False,
+                    )
+                    if not batch:
+                        break
+                    collected_points.extend(batch)
+                    if next_offset is None:
+                        break
             except Exception as exc:
                 raise AppError(
                     code="QDRANT_SEARCH_ERROR",
@@ -566,7 +585,7 @@ class QdrantVectorRepository:
                 ) from exc
 
         candidates: List[RetrievedChunk] = []
-        for pt in points:
+        for pt in collected_points:
             payload = pt.payload or {}
             candidates.append(
                 RetrievedChunk(
@@ -580,3 +599,52 @@ class QdrantVectorRepository:
                 )
             )
         return candidates
+
+    def get_chunks_by_indices(
+        self,
+        document_id: str,
+        chunk_indices: Sequence[int],
+        owner_id: Optional[str] = None,
+    ) -> List[RetrievedChunk]:
+        """Fetch specific chunk_index neighbors for a document within owner scope."""
+        if not chunk_indices:
+            return []
+        with self._lock:
+            try:
+                if not self._client.collection_exists(self._collection_name):
+                    return []
+                must_conditions: List[Any] = [
+                    FieldCondition(key="document_id", match=MatchValue(value=document_id)),
+                    FieldCondition(key="chunk_index", match=MatchAny(any=list(chunk_indices))),
+                ]
+                if owner_id is not None:
+                    must_conditions.append(
+                        FieldCondition(key="owner_id", match=MatchValue(value=owner_id))
+                    )
+                points, _ = self._client.scroll(
+                    collection_name=self._collection_name,
+                    scroll_filter=Filter(must=must_conditions),
+                    limit=len(chunk_indices),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+            except Exception:
+                return []
+
+        neighbors: List[RetrievedChunk] = []
+        for pt in points:
+            payload = pt.payload or {}
+            neighbors.append(
+                RetrievedChunk(
+                    chunk_id=str(payload.get("chunk_id", pt.id)),
+                    document_id=str(payload.get("document_id", document_id)),
+                    chunk_index=int(payload.get("chunk_index", 0)),
+                    content=str(payload.get("content", "")),
+                    similarity_score=0.0,
+                    content_type=str(payload.get("content_type", "text")),
+                    source_metadata=dict(payload.get("source_metadata", {})),
+                    retrieval_sources=["adjacent"],
+                )
+            )
+        neighbors.sort(key=lambda c: c.chunk_index)
+        return neighbors

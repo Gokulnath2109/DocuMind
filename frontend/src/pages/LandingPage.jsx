@@ -235,6 +235,7 @@ function AuthenticatedWorkspace({
             key={activeConversation?.conversation_id || 'new'}
             conversation={activeConversation}
             messages={messages}
+            documents={documents}
             draft={currentDraft}
             onDraftChange={setDraft}
             detailLoading={detailLoading}

@@ -11,6 +11,8 @@ _INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b-\u200d\u2060]")
 _HORIZONTAL_SPACE_RE = re.compile(r"[ \t\u00a0]+")
 # Collapse 3 or more consecutive newlines into a standard paragraph break (\n\n).
 _EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
+# Collapse TOC dot-leader sequences (e.g. ". . . . ." or ".....") cleanly.
+_DOT_LEADERS_RE = re.compile(r"(?:\.\s*){4,}")
 
 
 def clean_text(text: str) -> str:
@@ -32,7 +34,10 @@ def clean_text(text: str) -> str:
     normalized = _CONTROL_CHARS_RE.sub("", normalized)
     normalized = _INVISIBLE_CHARS_RE.sub("", normalized)
 
-    # 4. Normalize horizontal whitespace per line while preserving line breaks.
+    # 4. Collapse excessive TOC dot-leader sequences before line normalization.
+    normalized = _DOT_LEADERS_RE.sub(" ... ", normalized)
+
+    # 5. Normalize horizontal whitespace per line while preserving line breaks.
     lines = [
         _HORIZONTAL_SPACE_RE.sub(" ", line).strip()
         for line in normalized.split("\n")

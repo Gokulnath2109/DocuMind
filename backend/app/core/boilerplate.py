@@ -1,0 +1,75 @@
+"""Domain-independent detection of structural boilerplate chunks (TOC, index, title/copyright)."""
+
+import re
+from typing import Any, Dict, Optional
+
+_DOT_LEADER_RE = re.compile(r"(?:\.\s*){4,}")
+_INDEX_LINE_RE = re.compile(r"^[^.\n]{1,60},\s*\d+(?:\s*,\s*\d+)+\s*$")
+_TOC_LINE_RE = re.compile(r"^(?:\d+(?:\.\d+)*|[A-Z]\.?\d*)\s+.{2,80}\s+\d{1,4}\s*$")
+_FRONT_MATTER_RE = re.compile(
+    r"\b(?:table\s+of\s+contents|all\s+rights\s+reserved|isbn\b|copyright\s*[©(c)]|"
+    r"not\s+for\s+re-?distribution|printed\s+in|first\s+edition|second\s+edition|third\s+edition|"
+    r"version\s+\d+\.\d+\.\d+)\b",
+    re.IGNORECASE,
+)
+_BOILERPLATE_QUERY_RE = re.compile(
+    r"\b(?:table\s+of\s+contents|contents\s+page|preface|copyright|isbn|author|edition|"
+    r"title\s+page|front\s+matter|colophon|index\s+page|syllabus|chapters?\s+list)\b",
+    re.IGNORECASE,
+)
+
+
+def query_targets_boilerplate(query: str) -> bool:
+    """Return True when the user explicitly asks about document front-matter/TOC/metadata."""
+    return bool(_BOILERPLATE_QUERY_RE.search(query or ""))
+
+
+def is_boilerplate_chunk(
+    content: str,
+    source_metadata: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Identify TOC, back-of-book index, or title/copyright boilerplate chunks."""
+    if not content:
+        return False
+
+    dot_leaders = len(_DOT_LEADER_RE.findall(content))
+    if dot_leaders >= 2:
+        return True
+
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    if not lines:
+        return False
+
+    if dot_leaders >= 1 and all(
+        _DOT_LEADER_RE.search(ln) or _TOC_LINE_RE.match(ln) for ln in lines[:3]
+    ):
+        return True
+
+    # Back-of-book index: many lines like "operator, 205, 210" or comma-separated page numbers
+    index_like = sum(
+        1
+        for ln in lines
+        if _INDEX_LINE_RE.match(ln) or len(re.findall(r"\b\d{1,4}\b", ln)) >= 3 and "," in ln
+    )
+    if len(lines) >= 4 and (index_like / len(lines)) >= 0.4:
+        return True
+
+    # Table of Contents without dot leaders (e.g. "2.3 Expressions and statements 13")
+    toc_like = sum(
+        1
+        for ln in lines
+        if _TOC_LINE_RE.match(ln) or (len(ln) <= 45 and ln[-1:].isdigit())
+    )
+    if len(lines) >= 5 and (toc_like / len(lines)) >= 0.5:
+        return True
+
+    # Front-matter title / copyright / colophon pages on early pages
+    if _FRONT_MATTER_RE.search(content):
+        page_num = (source_metadata or {}).get("page_number")
+        if page_num is None or (isinstance(page_num, int) and page_num <= 20):
+            # Only flag if prose sentences are scarce (real chapters may mention "edition" once)
+            sentence_endings = len(re.findall(r"[.!?]\s+", content))
+            if sentence_endings <= 6:
+                return True
+
+    return False
