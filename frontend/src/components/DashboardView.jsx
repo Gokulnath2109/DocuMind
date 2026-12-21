@@ -86,7 +86,7 @@ export function DashboardView({
 
   const indexedRatio =
     totalDocs > 0 ? Math.round((indexedDocs / totalDocs) * 100) : 0;
-  const radius = 27;
+  const radius = 30;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference - (indexedRatio / 100) * circumference;
 
@@ -124,53 +124,29 @@ export function DashboardView({
 
   return (
     <div className="dashboard">
-      <div className="control-grid">
-        {/* Primary Interaction Hub: AI Research Assistant (Largest Visual Area) */}
-        <section
-          className="panel panel--command dash-panel dash-panel--assistant"
-          aria-label="AI Research Assistant"
-        >
-          <div>
-            <div className="panel__header">
-              <h2 className="panel__title">
-                <span className="hud-dot" aria-hidden="true" />
-                AI Research Assistant
-              </h2>
-              <span className="panel__meta">
-                {indexedDocs} indexed source{indexedDocs === 1 ? '' : 's'} ready
-              </span>
-            </div>
-
-            <div className="assistant-banner">
-              <p className="assistant-banner__title">
-                Grounded Multi-Turn Document Intelligence
-              </p>
-              <p className="assistant-banner__desc">
-                Query your indexed vector collection using hybrid semantic + BM25
-                retrieval with verifiable page-level citations.
-              </p>
-            </div>
-
-            <div className="prompt-chips" aria-label="Suggested Prompts">
-              {SUGGESTED_PROMPTS.map((promptText) => (
-                <button
-                  key={promptText}
-                  type="button"
-                  className="prompt-chip"
-                  onClick={() =>
-                    onAskSuggestedQuestion
-                      ? onAskSuggestedQuestion(promptText)
-                      : onCreateConversation()
-                  }
-                >
-                  <span>{promptText}</span>
-                  <span className="prompt-chip__arrow" aria-hidden="true">
-                    →
-                  </span>
-                </button>
-              ))}
-            </div>
+      {/* TOP ROW: Primary Feature – AI Research Assistant */}
+      <section
+        className="panel panel--command dash-panel dash-hero"
+        aria-label="AI Research Assistant"
+      >
+        <div className="dash-hero__left">
+          <div className="panel__header" style={{ marginBottom: '6px' }}>
+            <h2 className="panel__title">
+              <span className="hud-dot" aria-hidden="true" />
+              AI Research Assistant
+            </h2>
+            <span className="status-pill status-pill--progress">
+              {indexedDocs} source{indexedDocs === 1 ? '' : 's'} ready
+            </span>
           </div>
+
+          <h3 className="dash-hero__headline">
+            Grounded Multi-Turn Document Intelligence
+          </h3>
+          <p className="dash-hero__desc">
+            Query your indexed vector collection using hybrid semantic + BM25
+            retrieval with verifiable page-level citations.
+          </p>
 
           <div className="dashboard-hero__actions">
             <button
@@ -178,126 +154,46 @@ export function DashboardView({
               className="btn btn--primary btn--sm"
               onClick={() => onCreateConversation()}
             >
-              + Launch AI Chat
+              Launch AI Chat
             </button>
             <button
               type="button"
               className="btn btn--secondary btn--sm"
               onClick={() => onNavigateTab('documents')}
             >
-              Upload & Index PDFs
+              Upload &amp; Index PDFs
             </button>
           </div>
-        </section>
-
-        {/* Top-Right Stack: Document Intelligence Status + Pipeline Telemetry */}
-        <div className="dash-right-top">
-          <section
-            className="panel panel--illuminated dash-panel"
-            aria-label="Document Intelligence Status"
-          >
-            <div className="panel__header">
-              <h2 className="panel__title">
-                <span className="hud-dot" aria-hidden="true" />
-                Document Intelligence Status
-              </h2>
-              <button
-                type="button"
-                className="btn-refresh"
-                onClick={onRefreshDocs}
-                disabled={docsLoading}
-              >
-                {docsLoading ? 'Syncing...' : 'Sync'}
-              </button>
-            </div>
-
-            <div className="ring-card">
-              <div
-                className="ring-wrap"
-                aria-label={`Indexed ratio ${indexedRatio}%`}
-              >
-                <svg className="ring-svg" viewBox="0 0 68 68">
-                  <circle className="ring-track" cx="34" cy="34" r={radius} />
-                  <circle
-                    className="ring-fill"
-                    cx="34"
-                    cy="34"
-                    r={radius}
-                    strokeDasharray={circumference}
-                    strokeDashoffset={dashOffset}
-                  />
-                </svg>
-                <div className="ring-center">
-                  <span>{indexedRatio}%</span>
-                  <small>Indexed</small>
-                </div>
-              </div>
-
-              <div className="mini-metrics mini-metrics--4">
-                <div className="mini-metric">
-                  <span className="mini-metric__label">Total</span>
-                  <span className="mini-metric__val">
-                    {docsLoading && totalDocs === 0 ? '—' : totalDocs}
-                  </span>
-                </div>
-                <div className="mini-metric">
-                  <span className="mini-metric__label">Indexed</span>
-                  <span className="mini-metric__val stat-card__value--cyan">
-                    {docsLoading && totalDocs === 0 ? '—' : indexedDocs}
-                  </span>
-                </div>
-                <div className="mini-metric">
-                  <span className="mini-metric__label">Active</span>
-                  <span className="mini-metric__val stat-card__value--warning">
-                    {docsLoading && totalDocs === 0 ? '—' : activeDocs}
-                  </span>
-                </div>
-                <div className="mini-metric">
-                  <span className="mini-metric__label">Failed</span>
-                  <span className="mini-metric__val stat-card__value--danger">
-                    {docsLoading && totalDocs === 0 ? '—' : failedDocs}
-                  </span>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section
-            className="panel dash-panel dash-panel--telemetry"
-            aria-label="Pipeline Telemetry"
-          >
-            <div className="panel__header">
-              <h2 className="panel__title">Pipeline Telemetry</h2>
-              <span className="panel__meta">Live workspace state</span>
-            </div>
-            <div className="mini-metrics mini-metrics--3">
-              <div className="mini-metric">
-                <span className="mini-metric__label">Threads</span>
-                <span className="mini-metric__val">
-                  {convosLoading && conversations.length === 0
-                    ? '—'
-                    : conversations.length}
-                </span>
-              </div>
-              <div className="mini-metric">
-                <span className="mini-metric__label">Index Rate</span>
-                <span className="mini-metric__val stat-card__value--cyan">
-                  {indexedRatio}%
-                </span>
-              </div>
-              <div className="mini-metric">
-                <span className="mini-metric__label">Vector Store</span>
-                <span className="mini-metric__val stat-card__value--cyan">
-                  Qdrant
-                </span>
-              </div>
-            </div>
-          </section>
         </div>
 
-        {/* Bottom-Left: Knowledge Base */}
+        <div className="dash-hero__right">
+          <span className="dash-hero__prompts-label">Suggested Queries</span>
+          <div className="prompt-chips" aria-label="Suggested Prompts">
+            {SUGGESTED_PROMPTS.map((promptText) => (
+              <button
+                key={promptText}
+                type="button"
+                className="prompt-chip"
+                onClick={() =>
+                  onAskSuggestedQuestion
+                    ? onAskSuggestedQuestion(promptText)
+                    : onCreateConversation()
+                }
+              >
+                <span>{promptText}</span>
+                <span className="prompt-chip__arrow" aria-hidden="true">
+                  →
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* MIDDLE ROW: Core Resources – Knowledge Base (60%) + Document Intelligence Status (40%) */}
+      <div className="dash-row dash-row--core">
         <section
-          className="panel dash-panel dash-panel--kb"
+          className="panel dash-panel"
           aria-label="Knowledge Base"
         >
           <div className="panel__header">
@@ -308,7 +204,7 @@ export function DashboardView({
                 className="btn btn--ghost btn--xs"
                 onClick={() => onNavigateTab('documents')}
               >
-                Manage All ({totalDocs})
+                Manage All
               </button>
             </div>
           </div>
@@ -367,9 +263,177 @@ export function DashboardView({
           )}
         </section>
 
-        {/* Bottom-Center: Recent Research Threads */}
         <section
-          className="panel dash-panel dash-panel--threads"
+          className="panel panel--illuminated dash-panel dash-panel--status"
+          aria-label="Document Intelligence Status"
+        >
+          <div className="panel__header">
+            <h2 className="panel__title">
+              <span className="hud-dot" aria-hidden="true" />
+              Document Intelligence Status
+            </h2>
+            <button
+              type="button"
+              className="btn-refresh"
+              onClick={onRefreshDocs}
+              disabled={docsLoading}
+            >
+              {docsLoading ? 'Syncing...' : 'Sync'}
+            </button>
+          </div>
+
+          <div className="ring-card">
+            <div
+              className="ring-wrap"
+              aria-label={`${indexedRatio}% Indexed`}
+            >
+              <svg className="ring-svg" viewBox="0 0 74 74">
+                <circle className="ring-track" cx="37" cy="37" r={radius} />
+                <circle
+                  className="ring-fill"
+                  cx="37"
+                  cy="37"
+                  r={radius}
+                  strokeDasharray={circumference}
+                  strokeDashoffset={dashOffset}
+                />
+              </svg>
+              <div className="ring-center">
+                <span>{indexedRatio}%</span>
+                <small>Indexed</small>
+              </div>
+            </div>
+
+            <div className="mini-metrics">
+              <div className="mini-metric">
+                <span className="mini-metric__label">Total Docs</span>
+                <span className="mini-metric__val">
+                  {docsLoading && totalDocs === 0 ? '—' : totalDocs}
+                </span>
+              </div>
+              <div className="mini-metric">
+                <span className="mini-metric__label">Indexed</span>
+                <span className="mini-metric__val stat-card__value--cyan">
+                  {docsLoading && totalDocs === 0 ? '—' : indexedDocs}
+                </span>
+              </div>
+              <div className="mini-metric">
+                <span className="mini-metric__label">In Pipeline</span>
+                <span className="mini-metric__val stat-card__value--warning">
+                  {docsLoading && totalDocs === 0 ? '—' : activeDocs}
+                </span>
+              </div>
+              <div className="mini-metric">
+                <span className="mini-metric__label">Failed</span>
+                <span className="mini-metric__val stat-card__value--danger">
+                  {docsLoading && totalDocs === 0 ? '—' : failedDocs}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* BOTTOM ROW: Supporting Intelligence – Retrieval Insights (42%) + Recent Research Threads (33%) + Pipeline Telemetry (25%) */}
+      <div className="dash-row dash-row--support">
+        <section
+          className="panel panel--violet dash-panel dash-panel--insights"
+          aria-label="Retrieval Insights"
+        >
+          <div className="panel__header">
+            <h2 className="panel__title">
+              <span className="hud-dot hud-dot--violet" aria-hidden="true" />
+              Retrieval Insights
+            </h2>
+            <button
+              type="button"
+              className="btn btn--ghost btn--xs"
+              onClick={() => onNavigateTab('evaluation')}
+            >
+              Full Report
+            </button>
+          </div>
+
+          {latestEval ? (
+            <div className="insights-content">
+              <div className="insights-meta-row">
+                <span className="panel__meta">
+                  Mode: <strong>{latestEval.execution_mode}</strong> ·{' '}
+                  {latestEval.dataset_id}
+                </span>
+                <div className="insights-badges">
+                  <span className="chat-badge chat-badge--info">
+                    Recall@5 {pct(recallVal)}
+                  </span>
+                  <span className="chat-badge">
+                    MRR {mrrVal !== null ? mrrVal.toFixed(2) : '—'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="insights-bars">
+                <div className="metric-bar-row">
+                  <div className="metric-bar-row__top">
+                    <span>Precision@5</span>
+                    <strong>{pct(precisionVal)}</strong>
+                  </div>
+                  <div className="metric-bar-track">
+                    <div
+                      className="metric-bar-fill"
+                      style={{
+                        width: `${Math.round((precisionVal || 0) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="metric-bar-row">
+                  <div className="metric-bar-row__top">
+                    <span>Faithfulness</span>
+                    <strong>{pct(faithfulnessVal)}</strong>
+                  </div>
+                  <div className="metric-bar-track">
+                    <div
+                      className="metric-bar-fill metric-bar-fill--success"
+                      style={{
+                        width: `${Math.round((faithfulnessVal || 0) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="metric-bar-row">
+                  <div className="metric-bar-row__top">
+                    <span>Answer Relevancy</span>
+                    <strong>{pct(relevancyVal)}</strong>
+                  </div>
+                  <div className="metric-bar-track">
+                    <div
+                      className="metric-bar-fill metric-bar-fill--violet"
+                      style={{
+                        width: `${Math.round((relevancyVal || 0) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="empty-state">
+              <p>No RAG evaluation benchmark recorded yet.</p>
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                onClick={() => onNavigateTab('evaluation')}
+              >
+                Open Evaluation Suite
+              </button>
+            </div>
+          )}
+        </section>
+
+        <section
+          className="panel dash-panel"
           aria-label="Recent Conversations"
         >
           <div className="panel__header">
@@ -443,112 +507,40 @@ export function DashboardView({
           )}
         </section>
 
-        {/* Bottom-Right: Retrieval Insights */}
         <section
-          className="panel panel--violet dash-panel dash-panel--insights"
-          aria-label="Retrieval Insights"
+          className="panel dash-panel dash-panel--telemetry"
+          aria-label="Pipeline Telemetry"
         >
-          <div>
-            <div className="panel__header">
-              <h2 className="panel__title">
-                <span className="hud-dot hud-dot--violet" aria-hidden="true" />
-                Retrieval Insights
-              </h2>
-              <button
-                type="button"
-                className="btn btn--ghost btn--xs"
-                onClick={() => onNavigateTab('evaluation')}
-              >
-                Full Report
-              </button>
-            </div>
-
-            {latestEval ? (
-              <>
-                <p
-                  className="panel__meta"
-                  style={{ marginTop: 0, marginBottom: '10px' }}
-                >
-                  {latestEval.execution_mode} · {latestEval.dataset_id}
-                </p>
-
-                <div className="insights-bars">
-                  <div className="metric-bar-row">
-                    <div className="metric-bar-row__top">
-                      <span>Precision@5</span>
-                      <strong>{pct(precisionVal)}</strong>
-                    </div>
-                    <div className="metric-bar-track">
-                      <div
-                        className="metric-bar-fill"
-                        style={{
-                          width: `${Math.round((precisionVal || 0) * 100)}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="metric-bar-row">
-                    <div className="metric-bar-row__top">
-                      <span>Faithfulness</span>
-                      <strong>{pct(faithfulnessVal)}</strong>
-                    </div>
-                    <div className="metric-bar-track">
-                      <div
-                        className="metric-bar-fill metric-bar-fill--success"
-                        style={{
-                          width: `${Math.round((faithfulnessVal || 0) * 100)}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="metric-bar-row">
-                    <div className="metric-bar-row__top">
-                      <span>Answer Relevancy</span>
-                      <strong>{pct(relevancyVal)}</strong>
-                    </div>
-                    <div className="metric-bar-track">
-                      <div
-                        className="metric-bar-fill metric-bar-fill--violet"
-                        style={{
-                          width: `${Math.round((relevancyVal || 0) * 100)}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className="empty-state">
-                <p>No RAG evaluation benchmark recorded yet.</p>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  onClick={() => onNavigateTab('evaluation')}
-                >
-                  Open Evaluation Suite
-                </button>
-              </div>
-            )}
+          <div className="panel__header">
+            <h2 className="panel__title">Pipeline Telemetry</h2>
+            <span className="telemetry-live">
+              <span className="hud-dot" aria-hidden="true" />
+              Real-time
+            </span>
           </div>
 
-          {latestEval && (
-            <div className="mini-metrics" style={{ marginTop: '10px' }}>
-              <div className="mini-metric">
-                <span className="mini-metric__label">Recall@5</span>
-                <span className="mini-metric__val stat-card__value--cyan">
-                  {pct(recallVal)}
-                </span>
-              </div>
-              <div className="mini-metric">
-                <span className="mini-metric__label">Mean MRR</span>
-                <span className="mini-metric__val stat-card__value--violet">
-                  {mrrVal !== null ? mrrVal.toFixed(2) : '—'}
-                </span>
-              </div>
+          <div className="telemetry-stack">
+            <div className="mini-metric">
+              <span className="mini-metric__label">Conversations</span>
+              <span className="mini-metric__val">
+                {convosLoading && conversations.length === 0
+                  ? '—'
+                  : conversations.length}
+              </span>
             </div>
-          )}
+            <div className="mini-metric">
+              <span className="mini-metric__label">Vector Store</span>
+              <span className="mini-metric__val stat-card__value--cyan">
+                Qdrant · documind_chunks
+              </span>
+            </div>
+            <div className="mini-metric">
+              <span className="mini-metric__label">Index Coverage</span>
+              <span className="mini-metric__val stat-card__value--violet">
+                {indexedDocs}/{totalDocs} ({indexedRatio}%)
+              </span>
+            </div>
+          </div>
         </section>
       </div>
     </div>
