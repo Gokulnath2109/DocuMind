@@ -38,6 +38,11 @@ const { AppShell } = loadJsxComponent('../src/components/AppShell.jsx');
 const { SettingsView } = loadJsxComponent('../src/components/SettingsView.jsx', {
   './BackendStatusBadge': { BackendStatusBadge },
 });
+const { DashboardView } = loadJsxComponent('../src/components/DashboardView.jsx', {
+  '../services/evaluationService': {
+    evaluationService: { listHistory: async () => [] },
+  },
+});
 
 test('AppShell renders Sidebar navigation, user profile, header, and active tab state', () => {
   const html = renderToStaticMarkup(
@@ -83,4 +88,48 @@ test('SettingsView renders profile, RAG preferences, and backend status cleanly'
   assert.equal(html.includes('Default RAG Preferences'), true);
   assert.equal(html.includes('HttpOnly JWT + CSRF'), true);
   assert.equal(html.includes('Save Preferences'), true);
+});
+
+test('DashboardView renders all six required sections cleanly', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(DashboardView, {
+      documents: [
+        {
+          document_id: 'doc-1',
+          original_filename: 'ml_book.pdf',
+          file_extension: '.pdf',
+          file_size: 1048576,
+          upload_timestamp: '2026-12-20T10:00:00Z',
+          processing_status: 'indexed',
+        },
+      ],
+      docsLoading: false,
+      docsError: null,
+      onRefreshDocs: () => {},
+      conversations: [
+        {
+          conversation_id: 'conv-1',
+          title: 'ML Fundamentals',
+          message_count: 4,
+          updated_at: '2026-12-20T11:00:00Z',
+        },
+      ],
+      convosLoading: false,
+      convosError: null,
+      onRefreshConvos: () => {},
+      onNavigateTab: () => {},
+      onSelectDocument: () => {},
+      onSelectConversation: () => {},
+      onCreateConversation: () => {},
+      onAskSuggestedQuestion: () => {},
+    })
+  );
+  assert.equal(html.includes('AI Research Assistant'), true);
+  assert.equal(html.includes('Document Intelligence Status'), true);
+  assert.equal(html.includes('Pipeline Telemetry'), true);
+  assert.equal(html.includes('Knowledge Base'), true);
+  assert.equal(html.includes('Recent Research Threads'), true);
+  assert.equal(html.includes('Retrieval Insights'), true);
+  assert.equal(html.includes('ml_book.pdf'), true);
+  assert.equal(html.includes('ML Fundamentals'), true);
 });
