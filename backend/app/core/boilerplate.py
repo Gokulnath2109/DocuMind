@@ -1,4 +1,4 @@
-"""Domain-independent detection of structural boilerplate chunks (TOC, index, title/copyright)."""
+"""Domain-independent detection of structural boilerplate chunks (TOC, index, title/copyright, generic preface)."""
 
 import re
 from typing import Any, Dict, Optional
@@ -12,15 +12,31 @@ _FRONT_MATTER_RE = re.compile(
     r"version\s+\d+\.\d+\.\d+)\b",
     re.IGNORECASE,
 )
+_PREFACE_HEADING_RE = re.compile(
+    r"^\s*(?:preface|foreword|acknowledg(?:e)?ments?|dedication|about\s+the\s+author|contributors?)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PREFACE_PHRASES_RE = re.compile(
+    r"\b(?:how\s+this\s+book\s+came\s+to\s+be|thank\s+you\s+to|helpful\s+suggestions|"
+    r"i\s+would\s+like\s+to\s+thank|special\s+thanks|worked\s+on\s+this\s+edition|"
+    r"corrections\s+and\s+suggestions|dedicated\s+to)\b",
+    re.IGNORECASE,
+)
+_TECHNICAL_SIGNAL_RE = re.compile(
+    r"(?:>>>|\bdef\s+\w+\s*\(|\bclass\s+\w+|\breturn\b|\bimport\s+\w+|\bassignment\s+statement\b|"
+    r"\bvariable\s+is\b|\bexpression\s+is\b|\bfunction\s+is\b)",
+    re.IGNORECASE,
+)
 _BOILERPLATE_QUERY_RE = re.compile(
-    r"\b(?:table\s+of\s+contents|contents\s+page|preface|copyright|isbn|author|edition|"
-    r"title\s+page|front\s+matter|colophon|index\s+page|syllabus|chapters?\s+list)\b",
+    r"\b(?:table\s+of\s+contents|contents\s+page|preface|foreword|acknowledg(?:e)?ments?|"
+    r"copyright|isbn|author|edition|title\s+page|front\s+matter|colophon|index\s+page|"
+    r"syllabus|chapters?\s+list)\b",
     re.IGNORECASE,
 )
 
 
 def query_targets_boilerplate(query: str) -> bool:
-    """Return True when the user explicitly asks about document front-matter/TOC/metadata."""
+    """Return True when the user explicitly asks about document front-matter/TOC/preface/metadata."""
     return bool(_BOILERPLATE_QUERY_RE.search(query or ""))
 
 
@@ -28,7 +44,7 @@ def is_boilerplate_chunk(
     content: str,
     source_metadata: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Identify TOC, back-of-book index, or title/copyright boilerplate chunks."""
+    """Identify TOC, back-of-book index, title/copyright, or generic preface boilerplate chunks."""
     if not content:
         return False
 
@@ -49,7 +65,7 @@ def is_boilerplate_chunk(
     index_like = sum(
         1
         for ln in lines
-        if _INDEX_LINE_RE.match(ln) or len(re.findall(r"\b\d{1,4}\b", ln)) >= 3 and "," in ln
+        if _INDEX_LINE_RE.match(ln) or (len(re.findall(r"\b\d{1,4}\b", ln)) >= 3 and "," in ln)
     )
     if len(lines) >= 4 and (index_like / len(lines)) >= 0.4:
         return True
@@ -63,13 +79,18 @@ def is_boilerplate_chunk(
     if len(lines) >= 5 and (toc_like / len(lines)) >= 0.5:
         return True
 
-    # Front-matter title / copyright / colophon pages on early pages
-    if _FRONT_MATTER_RE.search(content):
-        page_num = (source_metadata or {}).get("page_number")
-        if page_num is None or (isinstance(page_num, int) and page_num <= 20):
-            # Only flag if prose sentences are scarce (real chapters may mention "edition" once)
-            sentence_endings = len(re.findall(r"[.!?]\s+", content))
-            if sentence_endings <= 6:
-                return True
+    has_technical = bool(_TECHNICAL_SIGNAL_RE.search(content))
+
+    # Generic prefaces, forewords, acknowledgements, dedications (unless technical explanations dominate)
+    if not has_technical and (
+        _PREFACE_HEADING_RE.search(content) or len(_PREFACE_PHRASES_RE.findall(content)) >= 1
+    ):
+        return True
+
+    # Front-matter title / copyright / colophon pages
+    if _FRONT_MATTER_RE.search(content) and not has_technical:
+        sentence_endings = len(re.findall(r"[.!?]\s+", content))
+        if sentence_endings <= 6:
+            return True
 
     return False

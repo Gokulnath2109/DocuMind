@@ -272,10 +272,10 @@ class RetrievalService:
             else request.select_context
         )
 
-        # Fetch extra candidates if post-processing (dedup/rerank) may filter or reorder.
+        # Fetch extra candidates so boilerplate exclusion, dedup, and reranking have fallback candidates.
         fetch_k = (
             min(self._settings.max_top_k, max(effective_top_k * 4, 20))
-            if (use_dedup or use_rerank)
+            if (use_dedup or use_rerank or not query_targets_boilerplate(cleaned_query))
             else effective_top_k
         )
 
@@ -363,30 +363,17 @@ class RetrievalService:
                     near_duplicate_threshold=self._settings.near_duplicate_threshold,
                 )
 
-        # Downrank structural boilerplate (TOC, index, title/copyright pages) unless explicitly queried.
-        penalize_boilerplate = not query_targets_boilerplate(cleaned_query)
-        if penalize_boilerplate and results:
-            adjusted: list[RetrievedChunk] = []
-            for chunk in results:
-                if is_boilerplate_chunk(chunk.content, chunk.source_metadata):
-                    adjusted.append(
-                        chunk.model_copy(
-                            update={
-                                "similarity_score": round(max(-1.0, chunk.similarity_score - 0.25), 6),
-                                "rrf_score": round(chunk.rrf_score * 0.2, 6)
-                                if chunk.rrf_score is not None
-                                else None,
-                            }
-                        )
-                    )
-                else:
-                    adjusted.append(chunk)
-            if effective_mode == "semantic":
-                adjusted.sort(key=lambda c: c.similarity_score, reverse=True)
-            elif effective_mode == "hybrid":
-                adjusted.sort(key=lambda c: (c.rrf_score or 0.0, c.similarity_score), reverse=True)
-            results = adjusted
+        # Step 2: Exclude structural boilerplate (title, copyright, TOC, index, generic preface)
+        # unless the user explicitly queries front-matter/preface/TOC details.
+        exclude_boilerplate = not query_targets_boilerplate(cleaned_query)
+        if exclude_boilerplate and results:
+            results = [
+                chunk
+                for chunk in results
+                if not is_boilerplate_chunk(chunk.content, chunk.source_metadata)
+            ]
 
+        # Step 3: Rerank remaining non-boilerplate candidates and apply adaptive relevance filtering.
         if use_rerank and results:
             if timer is not None:
                 with timer.measure("reranking_ms"):
@@ -401,28 +388,15 @@ class RetrievalService:
                     chunks=results,
                     top_n=None,
                 )
-            if penalize_boilerplate:
-                rerank_adjusted: list[RetrievedChunk] = []
-                for chunk in results:
-                    if (
-                        chunk.rerank_score is not None
-                        and is_boilerplate_chunk(chunk.content, chunk.source_metadata)
-                    ):
-                        rerank_adjusted.append(
-                            chunk.model_copy(
-                                update={"rerank_score": round(chunk.rerank_score - 6.0, 6)}
-                            )
-                        )
-                    else:
-                        rerank_adjusted.append(chunk)
-                rerank_adjusted.sort(
-                    key=lambda c: c.rerank_score if c.rerank_score is not None else -math.inf,
-                    reverse=True,
-                )
-                results = rerank_adjusted[:effective_top_k]
-            else:
-                results = results[:effective_top_k]
+
+            results = self._filter_relevant_reranked(results)
+            results = results[:effective_top_k]
         else:
+            results = self._filter_relevant_unreranked(
+                results,
+                search_mode=effective_mode,
+                min_score=effective_min_score,
+            )
             results = results[:effective_top_k]
 
         # Enforce explicit document_id isolation invariant across all retrieval stages.
@@ -449,7 +423,10 @@ class RetrievalService:
                 owner_id=owner_id,
             )
             for nb in neighbors:
-                if nb.chunk_id not in existing_ids:
+                if nb.chunk_id not in existing_ids and (
+                    not exclude_boilerplate
+                    or not is_boilerplate_chunk(nb.content, nb.source_metadata)
+                ):
                     results.append(nb)
                     existing_ids.add(nb.chunk_id)
 
@@ -504,4 +481,59 @@ class RetrievalService:
             results=results,
             status="completed",
         )
+
+    @staticmethod
+    def _filter_relevant_reranked(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """Keep only genuinely relevant reranked candidates without forcing a fixed count."""
+        if not chunks:
+            return []
+        scores = [c.rerank_score for c in chunks if c.rerank_score is not None]
+        if not scores:
+            return chunks
+
+        top_r = max(scores)
+        # All candidates strongly rejected by CrossEncoder -> return empty for safe refusal.
+        if top_r <= -3.5:
+            return []
+
+        kept: list[RetrievedChunk] = []
+        for chunk in chunks:
+            r_score = chunk.rerank_score
+            if r_score is None:
+                continue
+            if top_r > 0.0:
+                if r_score > 0.0:
+                    kept.append(chunk)
+                elif r_score != 0.0 and r_score >= -1.5 and (top_r - r_score) <= 5.0:
+                    kept.append(chunk)
+            elif top_r == 0.0:
+                if r_score >= 0.0:
+                    kept.append(chunk)
+            else:
+                if r_score > -3.5 and (top_r - r_score) <= 3.0:
+                    kept.append(chunk)
+        return kept
+
+    @staticmethod
+    def _filter_relevant_unreranked(
+        chunks: list[RetrievedChunk],
+        search_mode: str,
+        min_score: Optional[float],
+    ) -> list[RetrievedChunk]:
+        """Drop zero-relevance candidates in unreranked semantic/hybrid modes."""
+        if not chunks:
+            return []
+        if search_mode == "semantic" and min_score is None:
+            top_s = max(c.similarity_score for c in chunks)
+            if top_s > 0.0:
+                return [c for c in chunks if c.similarity_score > 0.0]
+            return chunks
+        if search_mode == "hybrid":
+            return [
+                c
+                for c in chunks
+                if c.similarity_score > 0.0
+                or (c.keyword_score is not None and c.keyword_score > 0.0)
+            ]
+        return chunks
 
