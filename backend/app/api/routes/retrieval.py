@@ -10,6 +10,8 @@ from app.db.session import get_db_session
 from app.repositories.chunk_repository import JsonChunkRepository
 from app.repositories.document_repository import SqlAlchemyDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
+from app.repositories.extraction_repository import JsonExtractionRepository
+from app.repositories.intelligence_repository import JsonDocumentIntelligenceRepository
 from app.repositories.qdrant_repository import (
     QdrantVectorRepository,
     get_cached_qdrant_client,
@@ -29,11 +31,10 @@ def get_retrieval_service(
     session: Session = Depends(get_db_session),
 ) -> RetrievalService:
     """Dependency provider for RetrievalService."""
+    doc_repo = SqlAlchemyDocumentRepository(session, owner_id=current_user.id)
     embedding_service = EmbeddingService(
         settings=settings,
-        document_repository=SqlAlchemyDocumentRepository(
-            session, owner_id=current_user.id
-        ),
+        document_repository=doc_repo,
         chunk_repository=JsonChunkRepository(settings.chunks_dir),
         embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
     )
@@ -47,6 +48,11 @@ def get_retrieval_service(
         settings=settings,
         embedding_service=embedding_service,
         qdrant_repository=qdrant_repository,
+        document_repository=doc_repo,
+        intelligence_repository=JsonDocumentIntelligenceRepository(
+            settings.intelligence_dir
+        ),
+        extraction_repository=JsonExtractionRepository(settings.extractions_dir),
     )
 
 

@@ -349,3 +349,269 @@ def test_reranker_neighbor_expansion_and_generation_insufficient_context(tmp_pat
     r_ch99 = svc_neg.search(RetrievalSearchRequest(query="Summarize Chapter 99 only", top_k=5, rerank=True), owner_id="owner-1")
     assert r_ch99.total_results == 0
     qc.close()
+
+
+def test_document_name_resolution_cross_doc_and_chapter_coverage(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from app.repositories.document_repository import JsonDocumentRepository
+    from app.schemas.document import DocumentMetadata
+
+    doc_repo = JsonDocumentRepository(tmp_path / "docs_meta.json")
+    py_id = str(uuid.uuid4())
+    ml_id = str(uuid.uuid4())
+    py_dup_id = str(uuid.uuid4())
+    other_owner_py_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+
+    for did, own, fname, size, ts in [
+        (py_id, "owner-1", "py_book.pdf", 1000, now - timedelta(hours=2)),
+        (py_dup_id, "owner-1", "py_book.pdf", 1000, now - timedelta(hours=1)),
+        (ml_id, "owner-1", "ml_book.pdf", 2000, now),
+        (other_owner_py_id, "owner-2", "java_book.pdf", 1500, now),
+    ]:
+        doc_repo.create(
+            DocumentMetadata(
+                document_id=did,
+                owner_id=own,
+                original_filename=fname,
+                stored_filename=f"{did}.pdf",
+                file_extension=".pdf",
+                mime_type="application/pdf",
+                file_size=size,
+                storage_path=str(tmp_path / f"{did}.pdf"),
+                upload_timestamp=ts,
+                processing_status="indexed",
+            )
+        )
+
+    qc = QdrantClient(path=str(tmp_path / "qdrant_docres"))
+    qrepo = QdrantVectorRepository(qc, "test_docres", 4, 32)
+    pts = [
+        # Latest duplicate py_book (py_dup_id) has Ch 2 sections 2.1, 2.2, 2.3, 2.4, page 32
+        PointStruct(
+            id=point_id_for_chunk("py-21"), vector=[0.90, 0.10, 0.0, 0.0],
+            payload={"document_id": py_dup_id, "owner_id": "owner-1", "chunk_id": "py-21", "chunk_index": 1,
+                     "content": "2.1 Assignment statements create variables.", "content_type": "text",
+                     "source_metadata": {"type": "pdf", "page_number": 31, "page_numbers": [31], "chapter_number": "2", "section_number": "2.1"},
+                     "model_name": "test", "dimensions": 4},
+        ),
+        PointStruct(
+            id=point_id_for_chunk("py-22"), vector=[0.89, 0.11, 0.0, 0.0],
+            payload={"document_id": py_dup_id, "owner_id": "owner-1", "chunk_id": "py-22", "chunk_index": 2,
+                     "content": "2.2 Variable names on page 32.", "content_type": "text",
+                     "source_metadata": {"type": "pdf", "page_number": 32, "page_numbers": [32], "chapter_number": "2", "section_number": "2.2"},
+                     "model_name": "test", "dimensions": 4},
+        ),
+        PointStruct(
+            id=point_id_for_chunk("py-23"), vector=[0.88, 0.12, 0.0, 0.0],
+            payload={"document_id": py_dup_id, "owner_id": "owner-1", "chunk_id": "py-23", "chunk_index": 3,
+                     "content": "2.3 Expressions and statements.", "content_type": "text",
+                     "source_metadata": {"type": "pdf", "page_number": 32, "page_numbers": [32], "chapter_number": "2", "section_number": "2.3"},
+                     "model_name": "test", "dimensions": 4},
+        ),
+        PointStruct(
+            id=point_id_for_chunk("py-24"), vector=[0.87, 0.13, 0.0, 0.0],
+            payload={"document_id": py_dup_id, "owner_id": "owner-1", "chunk_id": "py-24", "chunk_index": 4,
+                     "content": "2.4 Script mode vs interactive mode.", "content_type": "text",
+                     "source_metadata": {"type": "pdf", "page_number": 33, "page_numbers": [33], "chapter_number": "2", "section_number": "2.4"},
+                     "model_name": "test", "dimensions": 4},
+        ),
+        # ML book also has page 32!
+        PointStruct(
+            id=point_id_for_chunk("ml-32"), vector=[0.95, 0.05, 0.0, 0.0],
+            payload={"document_id": ml_id, "owner_id": "owner-1", "chunk_id": "ml-32", "chunk_index": 1,
+                     "content": "k-NN neighbors on page 32 of ML book.", "content_type": "text",
+                     "source_metadata": {"type": "pdf", "page_number": 32, "page_numbers": [32], "chapter_number": "2", "section_number": "2.2"},
+                     "model_name": "test", "dimensions": 4},
+        ),
+        # Other owner's Java book must never be visible to owner-1
+        PointStruct(
+            id=point_id_for_chunk("java-1"), vector=[0.95, 0.05, 0.0, 0.0],
+            payload={"document_id": other_owner_py_id, "owner_id": "owner-2", "chunk_id": "java-1", "chunk_index": 1,
+                     "content": "Java classes and objects.", "content_type": "text",
+                     "source_metadata": {"type": "pdf", "page_number": 32, "page_numbers": [32], "chapter_number": "2"},
+                     "model_name": "test", "dimensions": 4},
+        ),
+    ]
+    for d in {p.payload["document_id"] for p in pts}:
+        qrepo.upsert_document_points(d, [p for p in pts if p.payload["document_id"] == d])
+
+    settings = Settings(
+        storage_dir=tmp_path / "st", qdrant_path=tmp_path / "qdrant_docres",
+        qdrant_collection_name="test_docres", qdrant_vector_size=4,
+        database_url="sqlite:///:memory:", jwt_secret_key="test-secret",
+        reranker_enabled_default=True,
+    )
+    # CrossEncoder gives -2.99 to py-22, -3.6 to others (reproducing Chapter 2 truncation bug)
+    reranker = _StubReranker({"py-21": -4.0, "py-22": -2.99, "py-23": -3.8, "py-24": -4.2, "ml-32": -2.5})
+    svc = RetrievalService(settings, _StubEmbeddingService([0.9, 0.1, 0.0, 0.0]), qrepo, reranker=reranker, document_repository=doc_repo)  # type: ignore[arg-type]
+
+    # 1. Python book + page 32 (no UI document_id) -> only py_dup_id, zero ml_book
+    r_py32 = svc.search(
+        RetrievalSearchRequest(query="Explain concepts on physical PDF page 32 of the Python book. Use that page only.", top_k=5, rerank=True, select_context=True),
+        owner_id="owner-1",
+    )
+    assert r_py32.total_results == 2
+    assert all(c.document_id == py_dup_id for c in r_py32.results)
+
+    # 2. ML book + page 32 -> only ml_id
+    r_ml32 = svc.search(
+        RetrievalSearchRequest(query="Explain concepts on page 32 of the ML book only.", top_k=5, rerank=True, select_context=True),
+        owner_id="owner-1",
+    )
+    assert [c.chunk_id for c in r_ml32.results] == ["ml-32"]
+
+    # 3. Python book + Chapter 2 only -> returns all 4 diverse sections despite <-3.5 CrossEncoder scores
+    r_ch2 = svc.search(
+        RetrievalSearchRequest(query="Summarize the main topics in Chapter 2 of the Python book. Use Chapter 2 only.", top_k=5, rerank=True, select_context=True),
+        owner_id="owner-1",
+    )
+    assert r_ch2.total_results == 4
+    assert {c.source_metadata["section_number"] for c in r_ch2.results} == {"2.1", "2.2", "2.3", "2.4"}
+
+    # 4. Generic "What is machine learning?" must NOT trigger document resolution
+    r_gen = svc.search(RetrievalSearchRequest(query="What is machine learning?", top_k=5, rerank=True), owner_id="owner-1")
+    assert r_gen.metadata_constraints.get("document_resolution") is None
+
+    # 5. Explicit UI document_id takes precedence over natural-language resolution
+    r_ui = svc.search(
+        RetrievalSearchRequest(query="Explain page 32 of the Python book", top_k=5, rerank=True, filters=RetrievalFilters(document_id=ml_id)),
+        owner_id="owner-1",
+    )
+    assert all(c.document_id == ml_id for c in r_ui.results)
+
+    # 6. Unmatched explicit document reference ("Java book" is owned by owner-2, not owner-1!) -> 0 results
+    r_unmatched = svc.search(RetrievalSearchRequest(query="Summarize Chapter 2 of the Java book only", top_k=5, rerank=True), owner_id="owner-1")
+    assert r_unmatched.total_results == 0
+    assert r_unmatched.metadata_constraints["document_resolution"]["status"] == "unmatched"
+
+    # 7. Ambiguous distinct files matching "notes document" -> 0 results
+    doc_repo.create(DocumentMetadata(document_id="amb-1", owner_id="owner-1", original_filename="notes_v1.pdf", stored_filename="amb-1.pdf", file_extension=".pdf", mime_type="application/pdf", file_size=100, storage_path="x", upload_timestamp=now, processing_status="indexed"))
+    doc_repo.create(DocumentMetadata(document_id="amb-2", owner_id="owner-1", original_filename="notes_v2.pdf", stored_filename="amb-2.pdf", file_extension=".pdf", mime_type="application/pdf", file_size=200, storage_path="y", upload_timestamp=now, processing_status="indexed"))
+    r_amb = svc.search(RetrievalSearchRequest(query="Explain the notes document", top_k=5, rerank=True), owner_id="owner-1")
+    assert r_amb.total_results == 0
+    assert r_amb.metadata_constraints["document_resolution"]["status"] == "ambiguous"
+
+    # 8. Unconstrained irrelevant query (all CrossEncoder <= -3.5) still returns 0 results
+    svc_irr = RetrievalService(
+        settings,
+        _StubEmbeddingService([0.9, 0.1, 0.0, 0.0]),
+        qrepo,
+        reranker=_StubReranker({"py-21": -5.0, "py-22": -5.0, "py-23": -5.0, "py-24": -5.0, "ml-32": -5.0}),
+        document_repository=doc_repo,
+    )  # type: ignore[arg-type]
+    r_irr = svc_irr.search(RetrievalSearchRequest(query="quantum baking recipes", top_k=5, rerank=True), owner_id="owner-1")
+    assert r_irr.total_results == 0
+    qc.close()
+
+
+def test_followup_resolver_preserves_document_and_structural_constraints() -> None:
+    import asyncio
+    from datetime import datetime, timezone
+    from app.schemas.conversation import ChatMessage
+    from app.services.followup_query_resolver import FollowupQueryResolver
+
+    settings = Settings(database_url="sqlite:///:memory:", jwt_secret_key="test-secret")
+    history = [ChatMessage(message_id="m1", conversation_id="c1", role="user", content="Hi", created_at=datetime.now(timezone.utc))]
+
+    class _RewriteProvider:
+        async def generate(self, req: Any) -> Any:
+            # Simulate an LLM rewrite that accidentally dropped "Python book", "page 32", and "only"
+            return type("R", (), {"text": "Explain the concepts discussed"})()
+
+    resolver = FollowupQueryResolver(settings, provider_factory=lambda _s, _p: _RewriteProvider())  # type: ignore[arg-type]
+
+    # Self-contained structural query with "that page" must NOT be rewritten at all
+    q1 = "Explain the concepts discussed on physical PDF page 32 of the Python book. Use that page only."
+    assert resolver.needs_resolution(q1, history) is False
+
+    # Query with unresolved pronoun "its" + structural constraints -> rewritten AND constraints preserved
+    q2 = "Explain its examples in Section 2.3 of the Python book only"
+    res2 = asyncio.run(resolver.resolve(q2, history))
+    assert "section 2.3" in res2.resolved_query.lower()
+    assert "python book" in res2.resolved_query.lower()
+    assert "only" in res2.resolved_query.lower()
+
+
+def test_extract_document_reference_instruction_phrases() -> None:
+    from app.core.query_understanding import extract_document_reference
+
+    assert (extract_document_reference("Explain Section 2.3 in more detail. Use the Python book only.") or "").lower() == "python"
+    assert (extract_document_reference("Refer to the Python book") or "").lower() == "python"
+    assert (extract_document_reference("Search in the Machine Learning book") or "").lower() == "machine learning"
+    assert (extract_document_reference("Explain Section 2.3 using the Python book") or "").lower() == "python"
+    assert extract_document_reference("What is machine learning?") is None
+
+
+def test_exact_physical_page_slicing_and_missing_extraction_fallback(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from app.repositories.extraction_repository import JsonExtractionRepository
+    from app.schemas.extraction import ExtractedSection, ExtractionResult, SourceInfo
+
+    doc_id = str(uuid.uuid4())
+    qc = QdrantClient(path=str(tmp_path / "qdrant_pg"))
+    qrepo = QdrantVectorRepository(qc, "test_pg_slice", 4, 32)
+    qrepo.upsert_document_points(
+        doc_id,
+        [
+            PointStruct(
+                id=point_id_for_chunk("c-multi"),
+                vector=[0.9, 0.1, 0.0, 0.0],
+                payload={
+                    "document_id": doc_id,
+                    "owner_id": "owner-1",
+                    "chunk_id": "c-multi",
+                    "chunk_index": 1,
+                    "content": "[Chapter 2 > 2.2 Variable names]\n2.2 Variable names\n\nThis paragraph belongs to page 31 only.\n\nVariable names on page 32 can be as long as you like.",
+                    "content_type": "text",
+                    "source_metadata": {
+                        "type": "pdf",
+                        "page_number": 32,
+                        "page_numbers": [31, 32],
+                        "chapter_number": "2",
+                        "section_number": "2.2",
+                    },
+                    "model_name": "test",
+                    "dimensions": 4,
+                },
+            )
+        ],
+    )
+    ext_repo = JsonExtractionRepository(tmp_path / "extractions")
+    ext_repo.save(
+        ExtractionResult(
+            document_id=doc_id,
+            filename="py_book.pdf",
+            file_type="pdf",
+            extracted_at=datetime.now(timezone.utc),
+            total_pages=32,
+            total_sections=2,
+            sections=[
+                ExtractedSection(section_index=1, content="2.2 Variable names\nThis paragraph belongs to page 31 only.", source=SourceInfo(type="pdf", page_number=31)),
+                ExtractedSection(section_index=2, content="Variable names on page 32 can be as long as you like.", source=SourceInfo(type="pdf", page_number=32)),
+            ],
+        )
+    )
+    settings = Settings(
+        storage_dir=tmp_path / "st", qdrant_path=tmp_path / "qdrant_pg",
+        qdrant_collection_name="test_pg_slice", qdrant_vector_size=4,
+        database_url="sqlite:///:memory:", jwt_secret_key="test-secret",
+        reranker_enabled_default=False,
+    )
+    svc = RetrievalService(settings, _StubEmbeddingService([0.9, 0.1, 0.0, 0.0]), qrepo, extraction_repository=ext_repo)  # type: ignore[arg-type]
+    res = svc.search(RetrievalSearchRequest(query="Explain concepts on page 32 only", top_k=5), owner_id="owner-1")
+    assert len(res.results) == 1
+    hit = res.results[0]
+    assert hit.chunk_id == "c-multi"
+    assert hit.source_metadata["page_number"] == 32
+    assert hit.source_metadata["page_numbers"] == [31, 32]
+    assert "page 32 can be as long as you like" in hit.content
+    assert "page 31 only" not in hit.content
+    assert hit.matched_metadata["page_sliced_to"] == 32
+
+    # Missing extraction data falls back safely without crashing
+    svc_no_ext = RetrievalService(settings, _StubEmbeddingService([0.9, 0.1, 0.0, 0.0]), qrepo, extraction_repository=JsonExtractionRepository(tmp_path / "empty_ext"))  # type: ignore[arg-type]
+    res_no_ext = svc_no_ext.search(RetrievalSearchRequest(query="Explain concepts on page 32 only", top_k=5), owner_id="owner-1")
+    assert len(res_no_ext.results) == 1
+    assert res_no_ext.results[0].matched_metadata.get("page_slice_fallback") is True
+    qc.close()

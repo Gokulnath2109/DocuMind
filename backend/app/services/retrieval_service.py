@@ -17,9 +17,20 @@ from app.core.keyword_search import (
     score_bm25,
     tokenize_keywords,
 )
-from app.core.metadata_retrieval import apply_metadata_reranking
-from app.core.query_understanding import QueryMetadataIntent, parse_query_intent
+from app.core.metadata_retrieval import (
+    apply_metadata_reranking,
+    slice_chunk_to_exact_page,
+)
+from app.core.query_understanding import (
+    DocumentResolutionResult,
+    QueryMetadataIntent,
+    parse_query_intent,
+    resolve_document_reference,
+)
 from app.core.timing import get_current_timer
+from app.repositories.document_repository import DocumentRepository
+from app.repositories.extraction_repository import ExtractionRepository
+from app.repositories.intelligence_repository import JsonDocumentIntelligenceRepository
 from app.repositories.qdrant_repository import QdrantVectorRepository
 from app.schemas.retrieval import (
     RetrievalFilters,
@@ -43,11 +54,17 @@ class RetrievalService:
         embedding_service: EmbeddingService,
         qdrant_repository: QdrantVectorRepository,
         reranker: BaseReranker | None = None,
+        document_repository: DocumentRepository | None = None,
+        intelligence_repository: JsonDocumentIntelligenceRepository | None = None,
+        extraction_repository: ExtractionRepository | None = None,
     ) -> None:
         self._settings = settings
         self._embedding_service = embedding_service
         self._qdrant_repository = qdrant_repository
         self._reranker: BaseReranker = reranker or CrossEncoderReranker(settings)
+        self._document_repository = document_repository
+        self._intelligence_repository = intelligence_repository
+        self._extraction_repository = extraction_repository
 
     def _validate_top_k(self, top_k: Optional[int]) -> int:
         effective = self._settings.default_top_k if top_k is None else top_k
@@ -302,14 +319,63 @@ class RetrievalService:
         )
 
         intent: Optional[QueryMetadataIntent] = None
+        doc_resolution: Optional[DocumentResolutionResult] = None
         effective_filters = normalized_filters
         parsed_filter_applied = False
         parsed_filter_fallback = False
 
         if use_metadata_aware:
             intent = parse_query_intent(cleaned_query, normalized_filters)
+            if (
+                (normalized_filters is None or normalized_filters.document_id is None)
+                and self._document_repository is not None
+            ):
+                owned_docs = self._document_repository.list_all()
+                titles: dict[str, str] = {}
+                if self._intelligence_repository is not None:
+                    for d in owned_docs:
+                        sdoc = self._intelligence_repository.get_by_document_id(d.document_id)
+                        if sdoc and sdoc.document_title:
+                            titles[d.document_id] = sdoc.document_title
+                doc_resolution = resolve_document_reference(
+                    cleaned_query,
+                    owned_docs,
+                    owner_id=owner_id,
+                    title_by_doc_id=titles,
+                )
+                if doc_resolution.status in {"unmatched", "ambiguous"}:
+                    transparency = intent.to_transparency_dict()
+                    transparency["document_resolution"] = {
+                        "status": doc_resolution.status,
+                        "requested_reference": doc_resolution.requested_reference,
+                        "candidate_ids": doc_resolution.candidate_ids,
+                    }
+                    transparency["no_matching_content"] = True
+                    return RetrievalSearchResponse(
+                        query=cleaned_query,
+                        top_k=effective_top_k,
+                        min_score=effective_min_score,
+                        search_mode=effective_mode,
+                        deduplicated=use_dedup,
+                        reranked=use_rerank,
+                        context_selected=use_context,
+                        metadata_aware=True,
+                        duplicates_removed=0,
+                        total_tokens=0 if use_context else None,
+                        filters=normalized_filters,
+                        metadata_constraints=transparency,
+                        total_results=0,
+                        results=[],
+                        status="completed",
+                    )
+                if doc_resolution.status == "resolved" and doc_resolution.document_id:
+                    base = effective_filters.model_copy() if effective_filters else RetrievalFilters()
+                    base.document_id = doc_resolution.document_id
+                    effective_filters = base
+                    parsed_filter_applied = True
+
             if intent.has_parsed_hard_constraints:
-                base = normalized_filters.model_copy() if normalized_filters else RetrievalFilters()
+                base = effective_filters.model_copy() if effective_filters else RetrievalFilters()
                 if base.chapter_number is None and base.chapter is None and intent.explicit_chapter_number:
                     base.chapter_number = intent.explicit_chapter_number
                     parsed_filter_applied = True
@@ -470,6 +536,13 @@ class RetrievalService:
             results = self._blend_rerank_with_prior(results, pre_rerank_ranks)
             if use_metadata_aware and intent is not None and results:
                 results = apply_metadata_reranking(results, cleaned_query, intent)
+            if (
+                effective_filters
+                and (effective_filters.chapter_number or effective_filters.chapter)
+                and not (effective_filters.section_number or effective_filters.section)
+                and len(results) > 1
+            ):
+                results = self._diversify_sections(results)
             results = results[:effective_top_k]
         else:
             results = self._filter_relevant_unreranked(
@@ -483,6 +556,34 @@ class RetrievalService:
 
         # Enforce explicit document_id and structural constraints across all retrieval stages.
         results = self._enforce_structural_constraints(results, effective_filters)
+
+        if (
+            effective_filters is not None
+            and effective_filters.page_number is not None
+            and self._extraction_repository is not None
+            and results
+        ):
+            target_page = effective_filters.page_number
+            ext_cache: dict[str, dict[int, str]] = {}
+            sliced_results: list[RetrievedChunk] = []
+            for ch in results:
+                pages_map = ext_cache.get(ch.document_id)
+                if pages_map is None:
+                    ext = self._extraction_repository.get_by_document_id(ch.document_id)
+                    pages_map = {}
+                    if ext is not None:
+                        for sec in ext.sections:
+                            pno = sec.source.page_number
+                            if isinstance(pno, int):
+                                pages_map[pno] = (
+                                    f"{pages_map[pno]}\n{sec.content}"
+                                    if pno in pages_map
+                                    else sec.content
+                                )
+                    ext_cache[ch.document_id] = pages_map
+                page_txt = pages_map.get(target_page, "")
+                sliced_results.append(slice_chunk_to_exact_page(ch, target_page, page_txt))
+            results = sliced_results
 
         # When preserve_document_order is enabled with context selection, include immediate
         # next-chunk neighbor of the top hit if budget allows (for concepts split across pages).
@@ -560,11 +661,46 @@ class RetrievalService:
 
         results = self._enforce_structural_constraints(results, effective_filters)
 
+        if (
+            effective_filters is not None
+            and effective_filters.page_number is not None
+            and self._extraction_repository is not None
+            and results
+        ):
+            target_page = effective_filters.page_number
+            ext_cache: dict[str, dict[int, str]] = {}
+            sliced_results: list[RetrievedChunk] = []
+            for ch in results:
+                pages_map = ext_cache.get(ch.document_id)
+                if pages_map is None:
+                    ext = self._extraction_repository.get_by_document_id(ch.document_id)
+                    pages_map = {}
+                    if ext is not None:
+                        for sec in ext.sections:
+                            pno = sec.source.page_number
+                            if isinstance(pno, int):
+                                pages_map[pno] = (
+                                    f"{pages_map[pno]}\n{sec.content}"
+                                    if pno in pages_map
+                                    else sec.content
+                                )
+                    ext_cache[ch.document_id] = pages_map
+                page_txt = pages_map.get(target_page, "")
+                sliced_results.append(slice_chunk_to_exact_page(ch, target_page, page_txt))
+            results = sliced_results
+
         transparency = intent.to_transparency_dict() if intent is not None else None
         if transparency is not None:
             transparency["parsed_filter_applied"] = parsed_filter_applied
             transparency["parsed_filter_fallback"] = parsed_filter_fallback
             transparency["no_matching_content"] = bool(not results and (parsed_filter_applied or effective_filters is not None))
+            if doc_resolution is not None and doc_resolution.status != "none":
+                transparency["document_resolution"] = {
+                    "status": doc_resolution.status,
+                    "requested_reference": doc_resolution.requested_reference,
+                    "document_id": doc_resolution.document_id,
+                    "matched_filename": doc_resolution.matched_filename,
+                }
 
         return RetrievalSearchResponse(
             query=cleaned_query,
@@ -666,6 +802,13 @@ class RetrievalService:
                 if r_score >= 0.0:
                     kept.append(chunk)
             else:
+                if has_structural_constraint:
+                    return [
+                        c
+                        for c in chunks
+                        if c.similarity_score > 0.0
+                        or (c.keyword_score is not None and c.keyword_score > 0.0)
+                    ]
                 if r_score > -3.5 and (top_r - r_score) <= 3.0:
                     kept.append(chunk)
 
@@ -677,6 +820,21 @@ class RetrievalService:
                 or (c.keyword_score is not None and c.keyword_score > 0.0)
             ]
         return kept
+
+    @staticmethod
+    def _diversify_sections(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """For broad chapter-level queries, surface distinct sections first while preserving rank order."""
+        first_per_section: list[RetrievedChunk] = []
+        remainder: list[RetrievedChunk] = []
+        seen_sections: set[str] = set()
+        for c in chunks:
+            sec = str((c.source_metadata or {}).get("section_number") or (c.source_metadata or {}).get("section") or "")
+            if sec and sec not in seen_sections:
+                seen_sections.add(sec)
+                first_per_section.append(c)
+            else:
+                remainder.append(c)
+        return first_per_section + remainder
 
     @staticmethod
     def _blend_rerank_with_prior(

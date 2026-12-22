@@ -2,8 +2,9 @@
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
+from app.schemas.document import DocumentMetadata
 from app.schemas.retrieval import RetrievalFilters
 
 _WORD_NUMBERS: Dict[str, str] = {
@@ -52,6 +53,28 @@ _EXPLANATION_PATTERNS = re.compile(
     r"\b(?:explain|how\s+does|how\s+do|why\s+does|why\s+do|difference\s+between|describe)\b",
     re.IGNORECASE,
 )
+_FILENAME_REF_RE = re.compile(
+    r"\b([A-Za-z0-9_\-]+\.(?:pdf|docx|pptx|txt|csv|xlsx|xls))\b",
+    re.IGNORECASE,
+)
+_DOC_PHRASE_RE = re.compile(
+    r"\b(?:(?:in|of|from|on|about|using)\s+)?(?:the\s+)?"
+    r"([A-Za-z][A-Za-z0-9\-]*(?:\s+[A-Za-z][A-Za-z0-9\-]*){0,2}?)\s+"
+    r"(?:book|document|manual|guide|paper|file)\b",
+    re.IGNORECASE,
+)
+_DOC_ALIASES: Dict[str, List[str]] = {
+    "python": ["py", "python", "think python"],
+    "py": ["py", "python"],
+    "ml": ["ml", "machine learning"],
+    "machine learning": ["ml", "machine learning"],
+}
+_GENERIC_DOC_WORDS = {
+    "the", "a", "an", "this", "that", "my", "your", "our", "same", "uploaded",
+    "in", "of", "from", "on", "about", "using", "for", "with", "to", "by", "at",
+    "use", "consult", "check", "search", "see", "open", "refer", "only",
+    "explain", "summarize", "describe", "show", "list", "read", "compare", "find",
+}
 
 
 @dataclass
@@ -206,3 +229,112 @@ def parse_query_intent(
     intent.inferred_content_types = list(dict.fromkeys(intent.inferred_content_types))
     intent.inferred_structure_types = list(dict.fromkeys(intent.inferred_structure_types))
     return intent
+
+
+@dataclass(frozen=True)
+class DocumentResolutionResult:
+    """Outcome of resolving an explicit natural-language document reference."""
+
+    requested_reference: Optional[str] = None
+    status: str = "none"  # "none" | "resolved" | "ambiguous" | "unmatched"
+    document_id: Optional[str] = None
+    matched_filename: Optional[str] = None
+    candidate_ids: List[str] = field(default_factory=list)
+
+
+def extract_document_reference(query: str) -> Optional[str]:
+    """Extract an explicit filename or '<name> book/document/...' reference, if any."""
+    m_file = _FILENAME_REF_RE.search(query)
+    if m_file:
+        return m_file.group(1).strip()
+
+    for m in _DOC_PHRASE_RE.finditer(query):
+        phrase = " ".join(m.group(1).strip().split())
+        tokens = phrase.split()
+        # If an article or preposition appears inside the captured span (e.g. "Use the Python"),
+        # keep only the noun phrase after the last determiner/preposition.
+        last_marker = -1
+        for idx, tok in enumerate(tokens):
+            if tok.lower() in {"the", "a", "an", "in", "of", "from", "on", "about", "using", "to"}:
+                last_marker = idx
+        if last_marker >= 0 and last_marker + 1 < len(tokens):
+            tokens = tokens[last_marker + 1 :]
+        words = [w for w in tokens if w.lower() not in _GENERIC_DOC_WORDS]
+        if words:
+            return " ".join(words)
+    return None
+
+
+def resolve_document_reference(
+    query: str,
+    documents: Sequence[DocumentMetadata],
+    owner_id: Optional[str] = None,
+    title_by_doc_id: Optional[Dict[str, str]] = None,
+) -> DocumentResolutionResult:
+    """Resolve an explicit document reference strictly against owner-scoped documents."""
+    ref = extract_document_reference(query)
+    if not ref:
+        return DocumentResolutionResult(status="none")
+
+    ref_low = ref.lower()
+    owned_docs = [
+        d
+        for d in documents
+        if owner_id is None or d.owner_id is None or d.owner_id == owner_id
+    ]
+    indexed_docs = [d for d in owned_docs if d.processing_status == "indexed"]
+    pool = indexed_docs or owned_docs
+
+    exact_file_matches: List[DocumentMetadata] = []
+    alias_matches: List[DocumentMetadata] = []
+    search_terms = _DOC_ALIASES.get(ref_low, [ref_low])
+
+    for doc in pool:
+        fname_low = doc.original_filename.lower()
+        stem_low = fname_low.rsplit(".", 1)[0].replace("_", " ").replace("-", " ")
+        title_low = (title_by_doc_id or {}).get(doc.document_id, "").lower()
+
+        if fname_low == ref_low or stem_low == ref_low or (title_low and title_low == ref_low):
+            exact_file_matches.append(doc)
+            continue
+
+        haystack = f"{stem_low} {title_low}".strip()
+        if any(
+            re.search(rf"\b{re.escape(term)}\b", haystack)
+            for term in search_terms
+        ):
+            alias_matches.append(doc)
+
+    matches = exact_file_matches or alias_matches
+    if not matches:
+        return DocumentResolutionResult(
+            requested_reference=ref,
+            status="unmatched",
+        )
+
+    if len(matches) == 1:
+        chosen = matches[0]
+        return DocumentResolutionResult(
+            requested_reference=ref,
+            status="resolved",
+            document_id=chosen.document_id,
+            matched_filename=chosen.original_filename,
+            candidate_ids=[chosen.document_id],
+        )
+
+    distinct_files = {(d.original_filename.lower(), d.file_size) for d in matches}
+    if len(distinct_files) == 1:
+        chosen = max(matches, key=lambda d: d.upload_timestamp)
+        return DocumentResolutionResult(
+            requested_reference=ref,
+            status="resolved",
+            document_id=chosen.document_id,
+            matched_filename=chosen.original_filename,
+            candidate_ids=[d.document_id for d in matches],
+        )
+
+    return DocumentResolutionResult(
+        requested_reference=ref,
+        status="ambiguous",
+        candidate_ids=[d.document_id for d in matches],
+    )

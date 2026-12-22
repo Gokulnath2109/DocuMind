@@ -28,9 +28,28 @@ Given <conversation_history> and <latest_question>, rewrite <latest_question> in
 
 Rules:
 1. Resolve pronouns and ambiguous references (e.g. "it", "its", "that database", "its limitations") using ONLY entities and topics explicitly mentioned in <conversation_history>.
-2. Do NOT invent facts, names, or topics not present in <conversation_history> or <latest_question>.
-3. If <latest_question> is already self-contained, return it unchanged.
-4. Output ONLY the rewritten standalone query text—no quotes, no explanations, no preamble."""
+2. Preserve ALL explicit document names (e.g. "Python book", "ML book", filenames), chapter numbers, section/subsection numbers, page numbers, and qualifiers like "only" verbatim.
+3. Do NOT invent facts, names, or topics not present in <conversation_history> or <latest_question>.
+4. If <latest_question> is already self-contained, return it unchanged.
+5. Output ONLY the rewritten standalone query text—no quotes, no explanations, no preamble."""
+
+_STRUCTURAL_SELF_CONTAINED_RE = re.compile(
+    r"\b(?:chapter|ch\.?|section|sec\.?|subsection|page|pg\.?|book|document)\b",
+    re.IGNORECASE,
+)
+_UNRESOLVED_PRONOUN_RE = re.compile(
+    r"\b(?:it|its|it's|they|them|their|theirs|he|she|former|latter|above|previous|earlier)\b",
+    re.IGNORECASE,
+)
+_PRESERVE_TOKENS_RE = re.compile(
+    r"(?:\b(?:chapter|ch\.?)\s+(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
+    r"|\b(?:subsection|section|sec\.?)\s+\d+(?:\.\d+)+\b"
+    r"|\b(?:on\s+)?(?:page|pg\.?|p\.)\s*\d{1,4}\b"
+    r"|\b[A-Za-z0-9_\-]+\.(?:pdf|docx|pptx|txt|csv|xlsx|xls)\b"
+    r"|\b(?:[A-Za-z0-9\-]+\s+){1,3}(?:book|document|manual|guide|paper|file)\b"
+    r"|\bonly\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +80,10 @@ class FollowupQueryResolver:
             return False
         cleaned = question.strip()
         if not cleaned:
+            return False
+        # Self-contained structural/document queries (e.g. "Use that page only" with "page 32 of the Python book")
+        # should not be rewritten unless they also contain an unresolved pronoun like "it"/"its"/"they".
+        if _STRUCTURAL_SELF_CONTAINED_RE.search(cleaned) and not _UNRESOLVED_PRONOUN_RE.search(cleaned):
             return False
         if _FOLLOWUP_PATTERNS.search(cleaned):
             return True
@@ -126,6 +149,14 @@ class FollowupQueryResolver:
                 resolved_query=question,
                 was_rewritten=False,
             )
+        # Preserve any explicit document/structural constraints from the original question
+        missing_constraints = [
+            m.group(0).strip()
+            for m in _PRESERVE_TOKENS_RE.finditer(question)
+            if m.group(0).strip().lower() not in rewritten.lower()
+        ]
+        if missing_constraints:
+            rewritten = f"{rewritten} {' '.join(missing_constraints)}".strip()
         was_changed = rewritten.lower() != question.strip().lower()
         return FollowupResolution(
             original_question=question,

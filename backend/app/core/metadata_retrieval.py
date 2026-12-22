@@ -148,3 +148,67 @@ def apply_metadata_reranking(
 
     scored.sort(key=lambda item: item[0], reverse=True)
     return [item[1] for item in scored]
+
+
+def slice_chunk_to_exact_page(
+    chunk: RetrievedChunk,
+    target_page: int,
+    page_text: str,
+) -> RetrievedChunk:
+    """Restrict a multi-page chunk's content to text attributable to target_page, preserving chunk_id and citations."""
+    pages = (chunk.source_metadata or {}).get("page_numbers") or []
+    if len(pages) <= 1 and (chunk.source_metadata or {}).get("page_number") == target_page:
+        return chunk
+    if not page_text or not page_text.strip():
+        matched_meta = dict(chunk.matched_metadata or {})
+        matched_meta["page_slice_fallback"] = True
+        return chunk.model_copy(update={"matched_metadata": matched_meta})
+
+    norm_page = " ".join(page_text.lower().split())
+    raw = chunk.content
+    prefix = ""
+    body = raw
+    if raw.startswith("[") and "]\n" in raw:
+        idx = raw.index("]\n")
+        prefix = raw[: idx + 2]
+        body = raw[idx + 2 :]
+
+    kept_lines: List[str] = []
+    for para in body.split("\n\n"):
+        para_clean = para.strip()
+        if not para_clean:
+            continue
+        norm_para = " ".join(para_clean.lower().split())
+        if len(norm_para) >= 12 and norm_para in norm_page:
+            kept_lines.append(para_clean)
+            continue
+        # Line/sentence-level match for paragraphs straddling a page break
+        matched_sub: List[str] = []
+        for ln in para_clean.splitlines():
+            ln_clean = ln.strip()
+            norm_ln = " ".join(ln_clean.lower().split())
+            if len(norm_ln) >= 10 and norm_ln in norm_page:
+                matched_sub.append(ln_clean)
+            elif len(norm_ln) >= 25:
+                # Sentence-level check
+                for sent in re.split(r"(?<=[.!?])\s+", ln_clean):
+                    ns = " ".join(sent.lower().split())
+                    if len(ns) >= 12 and ns in norm_page:
+                        matched_sub.append(sent.strip())
+        if matched_sub:
+            kept_lines.append("\n".join(matched_sub))
+
+    if not kept_lines:
+        matched_meta = dict(chunk.matched_metadata or {})
+        matched_meta["page_slice_fallback"] = True
+        return chunk.model_copy(update={"matched_metadata": matched_meta})
+
+    sliced_body = "\n\n".join(kept_lines)
+    matched_meta = dict(chunk.matched_metadata or {})
+    matched_meta["page_sliced_to"] = target_page
+    return chunk.model_copy(
+        update={
+            "content": f"{prefix}{sliced_body}",
+            "matched_metadata": matched_meta,
+        }
+    )
