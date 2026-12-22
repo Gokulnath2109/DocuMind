@@ -609,9 +609,72 @@ def test_exact_physical_page_slicing_and_missing_extraction_fallback(tmp_path: P
     assert "page 31 only" not in hit.content
     assert hit.matched_metadata["page_sliced_to"] == 32
 
-    # Missing extraction data falls back safely without crashing
+    # Missing extraction data excludes unsliced multi-page chunk under explicit page constraint
     svc_no_ext = RetrievalService(settings, _StubEmbeddingService([0.9, 0.1, 0.0, 0.0]), qrepo, extraction_repository=JsonExtractionRepository(tmp_path / "empty_ext"))  # type: ignore[arg-type]
     res_no_ext = svc_no_ext.search(RetrievalSearchRequest(query="Explain concepts on page 32 only", top_k=5), owner_id="owner-1")
-    assert len(res_no_ext.results) == 1
-    assert res_no_ext.results[0].matched_metadata.get("page_slice_fallback") is True
+    assert res_no_ext.total_results == 0
+
+    # No page constraint retains existing multi-page behaviour
+    res_no_pg = svc_no_ext.search(RetrievalSearchRequest(query="Variable names", top_k=5), owner_id="owner-1")
+    assert len(res_no_pg.results) == 1
+    assert "page 31 only" in res_no_pg.results[0].content
+
+    # Single-page chunks remain usable even without extraction data, and _to_source_citation uses sliced_to_page
+    qrepo.upsert_document_points(
+        doc_id,
+        [
+            PointStruct(
+                id=point_id_for_chunk("c-single"),
+                vector=[0.85, 0.15, 0.0, 0.0],
+                payload={
+                    "document_id": doc_id,
+                    "owner_id": "owner-1",
+                    "chunk_id": "c-single",
+                    "chunk_index": 2,
+                    "content": "Single page 32 definition: A variable is a name that refers to a value.",
+                    "content_type": "text",
+                    "source_metadata": {"type": "pdf", "page_number": 32, "page_numbers": [32]},
+                    "model_name": "test",
+                    "dimensions": 4,
+                },
+            )
+        ],
+    )
+    res_single = svc_no_ext.search(RetrievalSearchRequest(query="Explain concepts on page 32 only", top_k=5), owner_id="owner-1")
+    assert [c.chunk_id for c in res_single.results] == ["c-single"]
+
+    from app.services.generation_service import _to_source_citation
+
+    cite_ml = _to_source_citation(
+        1,
+        hit.model_copy(
+            update={
+                "source_metadata": {"type": "pdf", "page_number": 33, "page_numbers": [32, 33]},
+                "matched_metadata": {"page_sliced_to": 32},
+            }
+        ),
+    )
+    assert cite_ml.source_metadata["sliced_to_page"] == 32
+    assert cite_ml.source_metadata["page_number"] == 32
+    assert cite_ml.source_metadata["page_numbers"] == [32, 33]
+
+    # ML "training data." stub is excluded while legitimate short code is preserved
+    from app.core.metadata_retrieval import slice_chunk_to_exact_page
+
+    stub_chunk = hit.model_copy(
+        update={
+            "content": "[2 Supervised Learning > 2.2 k-NN]\n22\n© Author 2026.\n\ntraining data.\n\nFigure caption on page 33.",
+            "source_metadata": {"type": "pdf", "page_number": 33, "page_numbers": [32, 33], "chapter": "2 Supervised Learning", "section": "2.2 k-NN"},
+        }
+    )
+    assert slice_chunk_to_exact_page(stub_chunk, 32, "22\n© Author 2026.\ntraining data.") is None
+
+    short_code_chunk = hit.model_copy(
+        update={
+            "content": ">>> x = 17\n\nPage 31 prose.",
+            "source_metadata": {"type": "pdf", "page_number": 32, "page_numbers": [31, 32]},
+        }
+    )
+    kept_short = slice_chunk_to_exact_page(short_code_chunk, 32, ">>> x = 17")
+    assert kept_short is not None and ">>> x = 17" in kept_short.content
     qc.close()

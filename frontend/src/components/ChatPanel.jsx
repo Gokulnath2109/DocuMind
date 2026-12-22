@@ -16,6 +16,7 @@ export function extractCitedSourceNumbers(text) {
 
 function getCitationPageNumber(meta) {
   if (!meta) return null;
+  if (meta.sliced_to_page != null) return meta.sliced_to_page;
   if (meta.page_number != null) return meta.page_number;
   if (Array.isArray(meta.page_numbers) && meta.page_numbers.length > 0) {
     return meta.page_numbers[0];
@@ -27,7 +28,9 @@ export function formatCitationLocation(meta) {
   if (!meta) return '';
   const parts = [];
   if (meta.type) parts.push(meta.type.toUpperCase());
-  if (Array.isArray(meta.page_numbers) && meta.page_numbers.length > 1) {
+  if (meta.sliced_to_page != null) {
+    parts.push(`Page ${meta.sliced_to_page}`);
+  } else if (Array.isArray(meta.page_numbers) && meta.page_numbers.length > 1) {
     const minP = Math.min(...meta.page_numbers);
     const maxP = Math.max(...meta.page_numbers);
     parts.push(minP !== maxP ? `Pages ${minP}–${maxP}` : `Page ${minP}`);

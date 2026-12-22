@@ -1,7 +1,7 @@
 """Module 3: Metadata-aware scoring, reranking blending, and transparency helpers."""
 
 import re
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from app.core.query_understanding import QueryMetadataIntent
 from app.schemas.retrieval import RetrievedChunk
@@ -150,19 +150,60 @@ def apply_metadata_reranking(
     return [item[1] for item in scored]
 
 
+_BOILERPLATE_SLICE_LINE_RE = re.compile(
+    r"^(?:\d{1,4}|©.*|https?://\S+|online\s+draft\b.*|.*\bversion\s+\d+(?:\.\d+)*\b.*)$",
+    re.IGNORECASE,
+)
+_MEANINGFUL_SHORT_RE = re.compile(r"(?:>>>|def\s+\w+|class\s+\w+|=|:=|\b(?:is|means|refers\s+to)\b)")
+
+
+def _is_substantive_page_slice(
+    sliced_body: str,
+    meta: Dict[str, Any],
+    repeated_lines: Optional[set[str]] = None,
+) -> bool:
+    """Return True if a multi-page slice contains meaningful content beyond headers/copyright/stubs."""
+    chapter_txt = str(meta.get("chapter") or "").lower()
+    section_txt = str(meta.get("section") or "").lower()
+    meaningful_lines: List[str] = []
+    for raw_ln in sliced_body.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if _BOILERPLATE_SLICE_LINE_RE.match(ln):
+            continue
+        if repeated_lines and " ".join(low.split()) in repeated_lines:
+            continue
+        if chapter_txt and low in chapter_txt and len(ln) <= len(chapter_txt) + 12:
+            continue
+        if section_txt and low == section_txt:
+            continue
+        meaningful_lines.append(ln)
+
+    if not meaningful_lines:
+        return False
+    joined = " ".join(meaningful_lines)
+    non_ws = len("".join(joined.split()))
+    if non_ws >= 30:
+        return True
+    # Preserve legitimate short code, formulas, or definitions
+    return bool(_MEANINGFUL_SHORT_RE.search(joined)) and non_ws >= 6
+
+
 def slice_chunk_to_exact_page(
     chunk: RetrievedChunk,
     target_page: int,
     page_text: str,
-) -> RetrievedChunk:
-    """Restrict a multi-page chunk's content to text attributable to target_page, preserving chunk_id and citations."""
-    pages = (chunk.source_metadata or {}).get("page_numbers") or []
-    if len(pages) <= 1 and (chunk.source_metadata or {}).get("page_number") == target_page:
+    repeated_lines: Optional[set[str]] = None,
+) -> Optional[RetrievedChunk]:
+    """Restrict a multi-page chunk to text attributable to target_page, or exclude if unslicable/stub."""
+    meta = chunk.source_metadata or {}
+    pages = meta.get("page_numbers") or []
+    if len(pages) <= 1 and (meta.get("page_number") == target_page or target_page in pages):
         return chunk
     if not page_text or not page_text.strip():
-        matched_meta = dict(chunk.matched_metadata or {})
-        matched_meta["page_slice_fallback"] = True
-        return chunk.model_copy(update={"matched_metadata": matched_meta})
+        return None
 
     norm_page = " ".join(page_text.lower().split())
     raw = chunk.content
@@ -179,18 +220,16 @@ def slice_chunk_to_exact_page(
         if not para_clean:
             continue
         norm_para = " ".join(para_clean.lower().split())
-        if len(norm_para) >= 12 and norm_para in norm_page:
+        if (len(norm_para) >= 12 or (_MEANINGFUL_SHORT_RE.search(para_clean) and len(norm_para) >= 6)) and norm_para in norm_page:
             kept_lines.append(para_clean)
             continue
-        # Line/sentence-level match for paragraphs straddling a page break
         matched_sub: List[str] = []
         for ln in para_clean.splitlines():
             ln_clean = ln.strip()
             norm_ln = " ".join(ln_clean.lower().split())
-            if len(norm_ln) >= 10 and norm_ln in norm_page:
+            if (len(norm_ln) >= 10 or (_MEANINGFUL_SHORT_RE.search(ln_clean) and len(norm_ln) >= 6)) and norm_ln in norm_page:
                 matched_sub.append(ln_clean)
             elif len(norm_ln) >= 25:
-                # Sentence-level check
                 for sent in re.split(r"(?<=[.!?])\s+", ln_clean):
                     ns = " ".join(sent.lower().split())
                     if len(ns) >= 12 and ns in norm_page:
@@ -199,11 +238,12 @@ def slice_chunk_to_exact_page(
             kept_lines.append("\n".join(matched_sub))
 
     if not kept_lines:
-        matched_meta = dict(chunk.matched_metadata or {})
-        matched_meta["page_slice_fallback"] = True
-        return chunk.model_copy(update={"matched_metadata": matched_meta})
+        return None
 
     sliced_body = "\n\n".join(kept_lines)
+    if not _is_substantive_page_slice(sliced_body, meta, repeated_lines=repeated_lines):
+        return None
+
     matched_meta = dict(chunk.matched_metadata or {})
     matched_meta["page_sliced_to"] = target_page
     return chunk.model_copy(

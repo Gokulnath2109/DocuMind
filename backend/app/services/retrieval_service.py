@@ -564,13 +564,21 @@ class RetrievalService:
             and results
         ):
             target_page = effective_filters.page_number
-            ext_cache: dict[str, dict[int, str]] = {}
+            ext_cache: dict[str, tuple[dict[int, str], set[str]]] = {}
             sliced_results: list[RetrievedChunk] = []
             for ch in results:
-                pages_map = ext_cache.get(ch.document_id)
-                if pages_map is None:
+                pages = (ch.source_metadata or {}).get("page_numbers") or []
+                if len(pages) <= 1 and (
+                    (ch.source_metadata or {}).get("page_number") == target_page
+                    or target_page in pages
+                ):
+                    sliced_results.append(ch)
+                    continue
+                cached_ext = ext_cache.get(ch.document_id)
+                if cached_ext is None:
                     ext = self._extraction_repository.get_by_document_id(ch.document_id)
-                    pages_map = {}
+                    pages_map: dict[int, str] = {}
+                    line_pages: dict[str, set[int]] = {}
                     if ext is not None:
                         for sec in ext.sections:
                             pno = sec.source.page_number
@@ -580,9 +588,18 @@ class RetrievalService:
                                     if pno in pages_map
                                     else sec.content
                                 )
-                    ext_cache[ch.document_id] = pages_map
+                                for raw_ln in sec.content.splitlines():
+                                    norm_ln = " ".join(raw_ln.lower().split())
+                                    if norm_ln:
+                                        line_pages.setdefault(norm_ln, set()).add(pno)
+                    repeated = {ln for ln, pset in line_pages.items() if len(pset) >= 2}
+                    cached_ext = (pages_map, repeated)
+                    ext_cache[ch.document_id] = cached_ext
+                pages_map, repeated = cached_ext
                 page_txt = pages_map.get(target_page, "")
-                sliced_results.append(slice_chunk_to_exact_page(ch, target_page, page_txt))
+                sliced = slice_chunk_to_exact_page(ch, target_page, page_txt, repeated_lines=repeated)
+                if sliced is not None:
+                    sliced_results.append(sliced)
             results = sliced_results
 
         # When preserve_document_order is enabled with context selection, include immediate
@@ -668,13 +685,21 @@ class RetrievalService:
             and results
         ):
             target_page = effective_filters.page_number
-            ext_cache: dict[str, dict[int, str]] = {}
+            ext_cache: dict[str, tuple[dict[int, str], set[str]]] = {}
             sliced_results: list[RetrievedChunk] = []
             for ch in results:
-                pages_map = ext_cache.get(ch.document_id)
-                if pages_map is None:
+                pages = (ch.source_metadata or {}).get("page_numbers") or []
+                if len(pages) <= 1 and (
+                    (ch.source_metadata or {}).get("page_number") == target_page
+                    or target_page in pages
+                ):
+                    sliced_results.append(ch)
+                    continue
+                cached_ext = ext_cache.get(ch.document_id)
+                if cached_ext is None:
                     ext = self._extraction_repository.get_by_document_id(ch.document_id)
-                    pages_map = {}
+                    pages_map: dict[int, str] = {}
+                    line_pages: dict[str, set[int]] = {}
                     if ext is not None:
                         for sec in ext.sections:
                             pno = sec.source.page_number
@@ -684,9 +709,18 @@ class RetrievalService:
                                     if pno in pages_map
                                     else sec.content
                                 )
-                    ext_cache[ch.document_id] = pages_map
+                                for raw_ln in sec.content.splitlines():
+                                    norm_ln = " ".join(raw_ln.lower().split())
+                                    if norm_ln:
+                                        line_pages.setdefault(norm_ln, set()).add(pno)
+                    repeated = {ln for ln, pset in line_pages.items() if len(pset) >= 2}
+                    cached_ext = (pages_map, repeated)
+                    ext_cache[ch.document_id] = cached_ext
+                pages_map, repeated = cached_ext
                 page_txt = pages_map.get(target_page, "")
-                sliced_results.append(slice_chunk_to_exact_page(ch, target_page, page_txt))
+                sliced = slice_chunk_to_exact_page(ch, target_page, page_txt, repeated_lines=repeated)
+                if sliced is not None:
+                    sliced_results.append(sliced)
             results = sliced_results
 
         transparency = intent.to_transparency_dict() if intent is not None else None

@@ -141,4 +141,13 @@ test('formatCitationLocation formats multi-page range and single-page metadata',
     formatCitationLocation({ type: 'pdf', page_number: 31, page_numbers: [31] }),
     'PDF · Page 31'
   );
+  assert.equal(
+    formatCitationLocation({
+      type: 'pdf',
+      page_number: 32,
+      sliced_to_page: 32,
+      page_numbers: [32, 33],
+    }),
+    'PDF · Page 32'
+  );
 });

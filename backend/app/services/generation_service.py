@@ -174,6 +174,11 @@ def _to_source_citation(
         extractions_dir=extractions_dir,
         page_text_cache=page_text_cache,
     )
+    sliced_page = (chunk.matched_metadata or {}).get("page_sliced_to")
+    if isinstance(sliced_page, int) and sliced_page >= 1:
+        resolved_meta = dict(resolved_meta)
+        resolved_meta["sliced_to_page"] = sliced_page
+        resolved_meta["page_number"] = sliced_page
     return SourceCitation(
         source_number=source_number,
         document_id=chunk.document_id,
