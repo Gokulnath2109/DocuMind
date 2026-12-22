@@ -5,6 +5,9 @@ from typing import List, Optional
 
 from pydantic import BaseModel
 
+from app.schemas.chunk import ChunkingSummary
+from app.schemas.document_intelligence import DocumentIntelligenceSummary
+
 
 class DocumentMetadata(BaseModel):
     """Internal document metadata model (includes internal storage_path)."""
@@ -32,6 +35,8 @@ class DocumentResponse(BaseModel):
     file_size: int
     upload_timestamp: datetime
     processing_status: str
+    intelligence: Optional[DocumentIntelligenceSummary] = None
+    chunking: Optional[ChunkingSummary] = None
 
     @classmethod
     def from_metadata(cls, metadata: DocumentMetadata) -> "DocumentResponse":

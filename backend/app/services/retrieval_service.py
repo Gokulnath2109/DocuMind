@@ -17,6 +17,8 @@ from app.core.keyword_search import (
     score_bm25,
     tokenize_keywords,
 )
+from app.core.metadata_retrieval import apply_metadata_reranking
+from app.core.query_understanding import QueryMetadataIntent, parse_query_intent
 from app.core.timing import get_current_timer
 from app.repositories.qdrant_repository import QdrantVectorRepository
 from app.schemas.retrieval import (
@@ -120,12 +122,25 @@ class RetrievalService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
 
+        def _clean_opt(val: Optional[str]) -> Optional[str]:
+            if val is None:
+                return None
+            stripped = val.strip()
+            return stripped or None
+
         normalized = RetrievalFilters(
             document_id=doc_id,
             content_type=content_type,
             page_number=filters.page_number,
             slide_number=filters.slide_number,
             sheet_name=sheet_name,
+            chapter=_clean_opt(filters.chapter),
+            chapter_number=_clean_opt(filters.chapter_number),
+            section=_clean_opt(filters.section),
+            section_number=_clean_opt(filters.section_number),
+            subsection=_clean_opt(filters.subsection),
+            semantic_content_type=_clean_opt(filters.semantic_content_type),
+            structure_type=_clean_opt(filters.structure_type),
         )
         if not any(
             v is not None
@@ -135,6 +150,13 @@ class RetrievalService:
                 normalized.page_number,
                 normalized.slide_number,
                 normalized.sheet_name,
+                normalized.chapter,
+                normalized.chapter_number,
+                normalized.section,
+                normalized.section_number,
+                normalized.subsection,
+                normalized.semantic_content_type,
+                normalized.structure_type,
             )
         ):
             return None
@@ -271,6 +293,32 @@ class RetrievalService:
             if request.select_context is None
             else request.select_context
         )
+        use_metadata_aware = (
+            self._settings.metadata_aware_retrieval_default
+            if request.metadata_aware is None
+            else request.metadata_aware
+        )
+
+        intent: Optional[QueryMetadataIntent] = None
+        effective_filters = normalized_filters
+        parsed_filter_applied = False
+        parsed_filter_fallback = False
+
+        if use_metadata_aware:
+            intent = parse_query_intent(cleaned_query, normalized_filters)
+            if intent.has_parsed_hard_constraints:
+                base = normalized_filters.model_copy() if normalized_filters else RetrievalFilters()
+                if base.chapter_number is None and base.chapter is None and intent.explicit_chapter_number:
+                    base.chapter_number = intent.explicit_chapter_number
+                    parsed_filter_applied = True
+                if base.section_number is None and base.section is None and intent.explicit_section_number:
+                    base.section_number = intent.explicit_section_number
+                    parsed_filter_applied = True
+                if base.page_number is None and intent.explicit_page_number:
+                    base.page_number = intent.explicit_page_number
+                    parsed_filter_applied = True
+                if parsed_filter_applied:
+                    effective_filters = base
 
         # Fetch extra candidates so boilerplate exclusion, dedup, and reranking have fallback candidates.
         fetch_k = (
@@ -279,32 +327,32 @@ class RetrievalService:
             else effective_top_k
         )
 
-        timer = get_current_timer()
-        if effective_mode == "semantic":
-            results = self._run_semantic_search(
-                query=cleaned_query,
-                limit=fetch_k,
-                min_score=effective_min_score,
-                filters=normalized_filters,
-                owner_id=owner_id,
-            )
-        elif effective_mode == "keyword":
-            if timer is not None:
-                with timer.measure("keyword_retrieval_ms"):
-                    results = self._run_keyword_search(
-                        query=cleaned_query,
-                        top_k=fetch_k,
-                        filters=normalized_filters,
-                        owner_id=owner_id,
-                    )
-            else:
-                results = self._run_keyword_search(
+        def _execute_mode(active_filters: Optional[RetrievalFilters]) -> list[RetrievedChunk]:
+            timer = get_current_timer()
+            if effective_mode == "semantic":
+                return self._run_semantic_search(
                     query=cleaned_query,
-                    top_k=fetch_k,
-                    filters=normalized_filters,
+                    limit=fetch_k,
+                    min_score=effective_min_score,
+                    filters=active_filters,
                     owner_id=owner_id,
                 )
-        else:
+            if effective_mode == "keyword":
+                if timer is not None:
+                    with timer.measure("keyword_retrieval_ms"):
+                        return self._run_keyword_search(
+                            query=cleaned_query,
+                            top_k=fetch_k,
+                            filters=active_filters,
+                            owner_id=owner_id,
+                        )
+                return self._run_keyword_search(
+                    query=cleaned_query,
+                    top_k=fetch_k,
+                    filters=active_filters,
+                    owner_id=owner_id,
+                )
+
             candidate_k = min(
                 self._settings.max_top_k,
                 fetch_k * self._settings.hybrid_candidate_multiplier,
@@ -313,7 +361,7 @@ class RetrievalService:
                 query=cleaned_query,
                 limit=candidate_k,
                 min_score=effective_min_score,
-                filters=normalized_filters,
+                filters=active_filters,
                 owner_id=owner_id,
             )
             if timer is not None:
@@ -321,11 +369,11 @@ class RetrievalService:
                     keyword_results = self._run_keyword_search(
                         query=cleaned_query,
                         top_k=candidate_k,
-                        filters=normalized_filters,
+                        filters=active_filters,
                         owner_id=owner_id,
                     )
                 with timer.measure("hybrid_fusion_ms"):
-                    results = reciprocal_rank_fusion(
+                    return reciprocal_rank_fusion(
                         semantic_results=semantic_results,
                         keyword_results=keyword_results,
                         top_k=fetch_k,
@@ -333,21 +381,28 @@ class RetrievalService:
                         semantic_weight=self._settings.hybrid_semantic_weight,
                         keyword_weight=self._settings.hybrid_keyword_weight,
                     )
-            else:
-                keyword_results = self._run_keyword_search(
-                    query=cleaned_query,
-                    top_k=candidate_k,
-                    filters=normalized_filters,
-                    owner_id=owner_id,
-                )
-                results = reciprocal_rank_fusion(
-                    semantic_results=semantic_results,
-                    keyword_results=keyword_results,
-                    top_k=fetch_k,
-                    rrf_k=self._settings.rrf_k,
-                    semantic_weight=self._settings.hybrid_semantic_weight,
-                    keyword_weight=self._settings.hybrid_keyword_weight,
-                )
+            keyword_results = self._run_keyword_search(
+                query=cleaned_query,
+                top_k=candidate_k,
+                filters=active_filters,
+                owner_id=owner_id,
+            )
+            return reciprocal_rank_fusion(
+                semantic_results=semantic_results,
+                keyword_results=keyword_results,
+                top_k=fetch_k,
+                rrf_k=self._settings.rrf_k,
+                semantic_weight=self._settings.hybrid_semantic_weight,
+                keyword_weight=self._settings.hybrid_keyword_weight,
+            )
+
+        results = _execute_mode(effective_filters)
+        if not results and parsed_filter_applied:
+            # Safe fallback: parsed natural-language constraint matched 0 chunks (e.g. legacy chunks
+            # or out-of-range reference) -> retry with user-supplied filters only.
+            parsed_filter_fallback = True
+            results = _execute_mode(normalized_filters)
+        timer = get_current_timer()
 
         duplicates_removed = 0
         if use_dedup and results:
@@ -375,6 +430,7 @@ class RetrievalService:
 
         # Step 3: Rerank remaining non-boilerplate candidates and apply adaptive relevance filtering.
         if use_rerank and results:
+            pre_rerank_ranks = {c.chunk_id: idx for idx, c in enumerate(results, start=1)}
             if timer is not None:
                 with timer.measure("reranking_ms"):
                     results = self._reranker.rerank(
@@ -390,6 +446,9 @@ class RetrievalService:
                 )
 
             results = self._filter_relevant_reranked(results)
+            results = self._blend_rerank_with_prior(results, pre_rerank_ranks)
+            if use_metadata_aware and intent is not None and results:
+                results = apply_metadata_reranking(results, cleaned_query, intent)
             results = results[:effective_top_k]
         else:
             results = self._filter_relevant_unreranked(
@@ -397,6 +456,8 @@ class RetrievalService:
                 search_mode=effective_mode,
                 min_score=effective_min_score,
             )
+            if use_metadata_aware and intent is not None and results:
+                results = apply_metadata_reranking(results, cleaned_query, intent, max_bonus=0.08)
             results = results[:effective_top_k]
 
         # Enforce explicit document_id isolation invariant across all retrieval stages.
@@ -422,10 +483,22 @@ class RetrievalService:
                 neighbor_indices,
                 owner_id=owner_id,
             )
+            top_ch = top_hit.source_metadata.get("chapter")
+            top_sec = top_hit.source_metadata.get("section")
             for nb in neighbors:
-                if nb.chunk_id not in existing_ids and (
-                    not exclude_boilerplate
-                    or not is_boilerplate_chunk(nb.content, nb.source_metadata)
+                nb_ch = nb.source_metadata.get("chapter")
+                nb_sec = nb.source_metadata.get("section")
+                same_hierarchy = (
+                    (top_ch is None or nb_ch is None or nb_ch == top_ch)
+                    and (top_sec is None or nb_sec is None or nb_sec == top_sec)
+                )
+                if (
+                    nb.chunk_id not in existing_ids
+                    and same_hierarchy
+                    and (
+                        not exclude_boilerplate
+                        or not is_boilerplate_chunk(nb.content, nb.source_metadata)
+                    )
                 ):
                     results.append(nb)
                     existing_ids.add(nb.chunk_id)
@@ -466,6 +539,11 @@ class RetrievalService:
                     preserve_document_order=request.preserve_document_order,
                 )
 
+        transparency = intent.to_transparency_dict() if intent is not None else None
+        if transparency is not None:
+            transparency["parsed_filter_applied"] = parsed_filter_applied
+            transparency["parsed_filter_fallback"] = parsed_filter_fallback
+
         return RetrievalSearchResponse(
             query=cleaned_query,
             top_k=effective_top_k,
@@ -474,9 +552,11 @@ class RetrievalService:
             deduplicated=use_dedup,
             reranked=use_rerank,
             context_selected=use_context,
+            metadata_aware=use_metadata_aware,
             duplicates_removed=duplicates_removed,
             total_tokens=total_tokens,
             filters=normalized_filters,
+            metadata_constraints=transparency,
             total_results=len(results),
             results=results,
             status="completed",
@@ -501,10 +581,15 @@ class RetrievalService:
             r_score = chunk.rerank_score
             if r_score is None:
                 continue
-            if top_r > 0.0:
+            if top_r >= 1.0:
+                # When CrossEncoder finds at least one strong positive match, reject negative-logit
+                # or zero-relevance candidates rather than padding with weak chunks.
                 if r_score > 0.0:
                     kept.append(chunk)
-                elif r_score != 0.0 and r_score >= -1.5 and (top_r - r_score) <= 5.0:
+            elif top_r > 0.0:
+                if r_score > 0.0:
+                    kept.append(chunk)
+                elif r_score != 0.0 and r_score >= -0.75:
                     kept.append(chunk)
             elif top_r == 0.0:
                 if r_score >= 0.0:
@@ -513,6 +598,33 @@ class RetrievalService:
                 if r_score > -3.5 and (top_r - r_score) <= 3.0:
                     kept.append(chunk)
         return kept
+
+    @staticmethod
+    def _blend_rerank_with_prior(
+        chunks: list[RetrievedChunk],
+        pre_rerank_ranks: dict[str, int],
+    ) -> list[RetrievedChunk]:
+        """Blend CrossEncoder probability with pre-rerank RRF/semantic rank so top semantic hits
+        with modest positive CrossEncoder scores are not displaced by tangential keyword hits."""
+        if len(chunks) <= 1:
+            return chunks
+
+        def _sigmoid(x: float) -> float:
+            if x >= 0:
+                return 1.0 / (1.0 + math.exp(-min(x, 20.0)))
+            ex = math.exp(max(x, -20.0))
+            return ex / (1.0 + ex)
+
+        total = max(len(pre_rerank_ranks), 1)
+        scored: list[tuple[float, RetrievedChunk]] = []
+        for chunk in chunks:
+            r_prob = _sigmoid(chunk.rerank_score or 0.0)
+            rank = pre_rerank_ranks.get(chunk.chunk_id, total)
+            prior = 1.0 / (1.0 + (rank - 1) * 0.5)
+            blended = 0.85 * r_prob + 0.15 * prior
+            scored.append((blended, chunk))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored]
 
     @staticmethod
     def _filter_relevant_unreranked(

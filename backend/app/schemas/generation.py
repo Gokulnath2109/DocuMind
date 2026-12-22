@@ -58,6 +58,7 @@ class SourceCitation(BaseModel):
     content_type: str
     source_metadata: Dict[str, Any]
     content_preview: str
+    content: Optional[str] = None
 
 
 class RetrievalMetadataSummary(BaseModel):

@@ -205,3 +205,70 @@ class DocumentIngestionService:
                 stage,
                 document_id,
             )
+
+    def reprocess_document(self, document_id: str) -> DocumentProcessResponse:
+        """Safely regenerate chunks, embeddings, and Qdrant index for an existing document."""
+        normalized_id = _validate_document_id(document_id)
+        lock = _get_document_lock(normalized_id)
+        if not lock.acquire(blocking=False):
+            raise AppError(
+                code="DOCUMENT_ALREADY_PROCESSING",
+                message=f"Document '{normalized_id}' is already being processed.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+        try:
+            record = self._document_repository.get_by_id(normalized_id)
+            if record is None:
+                raise AppError(
+                    code="DOCUMENT_NOT_FOUND",
+                    message=f"Document '{normalized_id}' was not found.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            if record.processing_status in _IN_PROGRESS_STATUSES:
+                raise AppError(
+                    code="DOCUMENT_ALREADY_PROCESSING",
+                    message=f"Document '{normalized_id}' is already being processed ({record.processing_status}).",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+
+            stages = ("extract", "chunk", "embed", "index")
+            executed: List[str] = []
+            for stage in stages:
+                self._document_repository.update_status(
+                    normalized_id, _STAGE_ACTIVE_STATUS[stage]
+                )
+                try:
+                    if stage == "extract":
+                        self._extraction_service.extract_document(normalized_id)
+                    elif stage == "chunk":
+                        self._chunking_service.chunk_document(normalized_id)
+                    elif stage == "embed":
+                        self._embedding_service.embed_document(normalized_id)
+                    elif stage == "index":
+                        self._vector_index_service.index_document(normalized_id)
+                    executed.append(stage)
+                except AppError:
+                    self._safe_mark_failed(normalized_id, stage)
+                    raise
+                except Exception as exc:
+                    self._safe_mark_failed(normalized_id, stage)
+                    logger.exception(
+                        "Unexpected reprocessing failure at stage '%s' for document '%s'",
+                        stage,
+                        normalized_id,
+                    )
+                    raise AppError(
+                        code="REPROCESSING_FAILED",
+                        message=f"Document reprocessing failed during {stage}.",
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    ) from exc
+
+            updated = self._document_repository.get_by_id(normalized_id)
+            assert updated is not None
+            return DocumentProcessResponse(
+                message="Document reprocessed with structure-aware chunking successfully.",
+                document=DocumentResponse.from_metadata(updated),
+                stages_executed=executed,
+            )
+        finally:
+            lock.release()

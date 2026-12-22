@@ -13,6 +13,13 @@ class RetrievalFilters(BaseModel):
     page_number: Optional[int] = None
     slide_number: Optional[int] = None
     sheet_name: Optional[str] = None
+    chapter: Optional[str] = None
+    chapter_number: Optional[str] = None
+    section: Optional[str] = None
+    section_number: Optional[str] = None
+    subsection: Optional[str] = None
+    semantic_content_type: Optional[str] = None
+    structure_type: Optional[str] = None
 
 
 class RetrievalSearchRequest(BaseModel):
@@ -25,6 +32,7 @@ class RetrievalSearchRequest(BaseModel):
     deduplicate: Optional[bool] = None
     rerank: Optional[bool] = None
     select_context: Optional[bool] = None
+    metadata_aware: Optional[bool] = None
     max_context_tokens: Optional[int] = None
     max_context_chars: Optional[int] = None
     preserve_document_order: bool = False
@@ -42,6 +50,8 @@ class RetrievedChunk(BaseModel):
     keyword_score: Optional[float] = None
     rrf_score: Optional[float] = None
     rerank_score: Optional[float] = None
+    metadata_score: Optional[float] = None
+    matched_metadata: Optional[Dict[str, Any]] = None
     retrieval_sources: Optional[List[str]] = None
     content_type: str = "text"
     source_metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -57,9 +67,11 @@ class RetrievalSearchResponse(BaseModel):
     deduplicated: bool = False
     reranked: bool = False
     context_selected: bool = False
+    metadata_aware: bool = False
     duplicates_removed: int = 0
     total_tokens: Optional[int] = None
     filters: Optional[RetrievalFilters] = None
+    metadata_constraints: Optional[Dict[str, Any]] = None
     total_results: int
     results: List[RetrievedChunk] = Field(default_factory=list)
     status: str = "completed"

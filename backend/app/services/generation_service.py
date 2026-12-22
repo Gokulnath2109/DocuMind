@@ -1,9 +1,12 @@
 """Context-grounded RAG answer generation service with hallucination controls."""
 
+import json
+from pathlib import Path
 import re
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
 from app.core.config import Settings
+from app.core.keyword_search import tokenize_keywords
 from app.llm.base import BaseLLMProvider, LLMGenerationRequest
 from app.llm.factory import create_llm_provider
 from app.prompts.rag_prompts import INSUFFICIENT_CONTEXT_ANSWER, build_rag_prompt
@@ -20,16 +23,157 @@ from app.services.retrieval_service import RetrievalService
 ProviderFactory = Callable[[Settings, Optional[str]], BaseLLMProvider]
 
 
-def _build_content_preview(content: str, max_chars: int = 240) -> str:
-    collapsed = " ".join(content.split())
+_CHAPTER_TRANSITION_RE = re.compile(
+    r"^\s*(?:\d+\s+)?chapter\s+\d+\b", re.IGNORECASE
+)
+_SECTION_HEADING_RE = re.compile(r"\b\d+\.\d+\s+[A-Z]")
+
+
+def _build_content_preview(
+    content: str,
+    max_chars: int = 240,
+    query: Optional[str] = None,
+) -> str:
+    """Build a meaningful passage preview without mutating the original chunk."""
+    collapsed = " ".join((content or "").split())
     if len(collapsed) <= max_chars:
         return collapsed
-    return collapsed[: max_chars - 3].rstrip() + "..."
+
+    query_terms = [
+        t for t in dict.fromkeys(tokenize_keywords(query or "")) if len(t) >= 2
+    ]
+    if not query_terms:
+        return collapsed[: max_chars - 3].rstrip() + "..."
+
+    # Build candidate start offsets at word boundaries (and sentence boundaries)
+    step = max(32, max_chars // 5)
+    starts = [0]
+    for m in re.finditer(r"(?<=[.!?])\s+", collapsed):
+        starts.append(m.end())
+    pos = step
+    while pos < len(collapsed) - 40:
+        space_idx = collapsed.rfind(" ", 0, pos)
+        if space_idx > 0:
+            starts.append(space_idx + 1)
+        pos += step
+    starts = sorted(set(s for s in starts if 0 <= s < len(collapsed)))
+
+    best_start = 0
+    best_score = (-1, -1, -1.0, 0)
+    for start in starts:
+        window = collapsed[start : start + max_chars]
+        w_lower = window.lower()
+        distinct_hits = sum(1 for term in query_terms if re.search(rf"\b{re.escape(term)}\b", w_lower))
+        if distinct_hits == 0:
+            # Also allow substring match for partial/stem overlap (e.g. reassign / reassignment)
+            distinct_hits = sum(1 for term in query_terms if term in w_lower)
+        total_hits = sum(w_lower.count(term) for term in query_terms)
+        heading_bonus = 1 if _SECTION_HEADING_RE.search(window) else 0
+        transition_penalty = -1 if _CHAPTER_TRANSITION_RE.match(window) else 0
+        candidate_score = (
+            distinct_hits,
+            total_hits + heading_bonus + transition_penalty,
+            -start / max(len(collapsed), 1),
+            0,
+        )
+        if candidate_score > best_score:
+            best_score = candidate_score
+            best_start = start
+
+    if best_score[0] == 0:
+        return collapsed[: max_chars - 3].rstrip() + "..."
+
+    prefix = "..." if best_start > 0 else ""
+    budget = max_chars - len(prefix)
+    snippet = collapsed[best_start : best_start + budget]
+    if best_start + budget < len(collapsed):
+        trim_budget = max(20, budget - 3)
+        raw_cut = collapsed[best_start : best_start + trim_budget]
+        last_space = raw_cut.rfind(" ")
+        if last_space > trim_budget // 2:
+            raw_cut = raw_cut[:last_space]
+        snippet = raw_cut.rstrip() + "..."
+    return f"{prefix}{snippet}"
+
+
+def _resolve_dominant_pdf_page(
+    chunk: RetrievedChunk,
+    extractions_dir: Optional[Path] = None,
+    page_text_cache: Optional[Dict[str, Dict[int, str]]] = None,
+) -> Dict[str, Any]:
+    """Resolve dominant PDF page at runtime for multi-page chunks using persisted extraction text."""
+    meta = dict(chunk.source_metadata)
+    if meta.get("type") != "pdf" or extractions_dir is None:
+        return meta
+
+    page_numbers = meta.get("page_numbers")
+    if not isinstance(page_numbers, list) or len(page_numbers) <= 1:
+        return meta
+
+    valid_pages = sorted({p for p in page_numbers if isinstance(p, int)})
+    if len(valid_pages) <= 1:
+        return meta
+
+    doc_pages: Optional[Dict[int, str]] = None
+    if page_text_cache is not None and chunk.document_id in page_text_cache:
+        doc_pages = page_text_cache[chunk.document_id]
+    else:
+        extraction_path = extractions_dir / f"{chunk.document_id}.json"
+        if extraction_path.exists() and extraction_path.is_file():
+            try:
+                raw = json.loads(extraction_path.read_text(encoding="utf-8"))
+                loaded: Dict[int, str] = {}
+                for sec in raw.get("sections", []):
+                    src = sec.get("source") or {}
+                    pno = src.get("page_number")
+                    if isinstance(pno, int):
+                        norm = " ".join((sec.get("content") or "").split()).lower()
+                        loaded[pno] = f"{loaded.get(pno, '')} {norm}".strip()
+                doc_pages = loaded
+                if page_text_cache is not None:
+                    page_text_cache[chunk.document_id] = doc_pages
+            except Exception:
+                doc_pages = None
+
+    if not doc_pages:
+        return meta
+
+    # Score each contributing page by how many chunk lines/segments match that page's text.
+    scores: Dict[int, int] = {p: 0 for p in valid_pages}
+    segments = [
+        " ".join(seg.split()).lower()
+        for seg in chunk.content.splitlines()
+        if len(seg.strip()) >= 8
+    ]
+    if not segments:
+        segments = [" ".join(chunk.content.split()).lower()]
+
+    for seg in segments:
+        for pno in valid_pages:
+            page_txt = doc_pages.get(pno, "")
+            if page_txt and seg in page_txt:
+                scores[pno] += len(seg)
+
+    if any(v > 0 for v in scores.values()):
+        dominant = max(valid_pages, key=lambda p: (scores[p], -p))
+        meta["page_number"] = dominant
+        meta["page_numbers"] = valid_pages
+
+    return meta
 
 
 def _to_source_citation(
-    source_number: int, chunk: RetrievedChunk
+    source_number: int,
+    chunk: RetrievedChunk,
+    query: Optional[str] = None,
+    extractions_dir: Optional[Path] = None,
+    page_text_cache: Optional[Dict[str, Dict[int, str]]] = None,
 ) -> SourceCitation:
+    resolved_meta = _resolve_dominant_pdf_page(
+        chunk,
+        extractions_dir=extractions_dir,
+        page_text_cache=page_text_cache,
+    )
     return SourceCitation(
         source_number=source_number,
         document_id=chunk.document_id,
@@ -38,8 +182,9 @@ def _to_source_citation(
         similarity_score=chunk.similarity_score,
         rerank_score=chunk.rerank_score,
         content_type=chunk.content_type,
-        source_metadata=dict(chunk.source_metadata),
-        content_preview=_build_content_preview(chunk.content),
+        source_metadata=resolved_meta,
+        content_preview=_build_content_preview(chunk.content, query=query),
+        content=chunk.content,
     )
 
 
@@ -245,8 +390,15 @@ class GenerationService:
                 generation_metadata=default_gen_meta,
             )
 
+        page_text_cache: Dict[str, Dict[int, str]] = {}
         citations: List[SourceCitation] = [
-            _to_source_citation(idx, chunk)
+            _to_source_citation(
+                idx,
+                chunk,
+                query=request.question,
+                extractions_dir=self._settings.extractions_dir,
+                page_text_cache=page_text_cache,
+            )
             for idx, chunk in enumerate(chunks, start=1)
         ]
 
@@ -461,8 +613,15 @@ class GenerationService:
             }
             return
 
+        page_text_cache: Dict[str, Dict[int, str]] = {}
         citations: List[SourceCitation] = [
-            _to_source_citation(idx, chunk)
+            _to_source_citation(
+                idx,
+                chunk,
+                query=request.question,
+                extractions_dir=self._settings.extractions_dir,
+                page_text_cache=page_text_cache,
+            )
             for idx, chunk in enumerate(chunks, start=1)
         ]
 

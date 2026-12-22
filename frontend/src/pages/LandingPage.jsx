@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { AppShell } from '../components/AppShell';
 import { AuthPage } from '../components/AuthPage';
 import { BackendStatusBadge } from '../components/BackendStatusBadge';
-import { ChatPanel } from '../components/ChatPanel';
+import { ChatPanel, extractCitedSourceNumbers } from '../components/ChatPanel';
 import { ConversationSidebar } from '../components/ConversationSidebar';
 import { DashboardView } from '../components/DashboardView';
 import { DocumentDetailsModal } from '../components/DocumentDetailsModal';
@@ -157,10 +157,16 @@ function AuthenticatedWorkspace({
     .find(
       (m) =>
         m.role === 'assistant' &&
-        Array.isArray(m.citations) &&
-        m.citations.length > 0
+        Array.isArray(m.sources || m.citations) &&
+        (m.sources || m.citations).length > 0
     );
-  const activeCitations = latestAssistantWithCitations?.citations || [];
+  const activeCitations =
+    latestAssistantWithCitations?.sources ||
+    latestAssistantWithCitations?.citations ||
+    [];
+  const activeCitedNumbers = extractCitedSourceNumbers(
+    latestAssistantWithCitations?.content
+  );
 
   const meta = PAGE_META[activeTab] || PAGE_META.dashboard;
 
@@ -263,17 +269,38 @@ function AuthenticatedWorkspace({
                     citations here.
                   </p>
                 ) : (
-                  activeCitations.map((cite) => (
+                  activeCitations.map((cite) => {
+                    const isCited = activeCitedNumbers.has(cite.source_number);
+                    const meta = cite.source_metadata || {};
+                    const pageNums = Array.isArray(meta.page_numbers)
+                      ? meta.page_numbers
+                      : [];
+                    const pageLabel =
+                      pageNums.length > 1
+                        ? `pp. ${Math.min(...pageNums)}–${Math.max(...pageNums)}`
+                        : (meta.page_number ?? cite.page_number) != null
+                        ? `p. ${meta.page_number ?? cite.page_number}`
+                        : null;
+                    return (
                     <div
                       key={`${cite.source_number}-${cite.chunk_id}`}
                       className="chat-citations__item"
                     >
                       <div className="chat-citations__header">
                         <strong>[{cite.source_number}]</strong>
+                        <span
+                          className={
+                            isCited
+                              ? 'chat-badge chat-badge--info'
+                              : 'chat-badge'
+                          }
+                        >
+                          {isCited ? 'Cited' : 'Retrieved · Uncited'}
+                        </span>
                         <span>{cite.document_name || 'Document'}</span>
-                        {cite.page_number != null && (
+                        {pageLabel && (
                           <span className="chat-badge">
-                            p. {cite.page_number}
+                            {pageLabel}
                           </span>
                         )}
                         {typeof cite.similarity_score === 'number' && (
@@ -288,7 +315,8 @@ function AuthenticatedWorkspace({
                         </p>
                       )}
                     </div>
-                  ))
+                  );
+                  })
                 )}
               </div>
             </aside>

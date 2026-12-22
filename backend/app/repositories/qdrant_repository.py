@@ -175,6 +175,55 @@ def _build_search_filter(
                 match=MatchValue(value=filters.sheet_name),
             )
         )
+    if filters.chapter is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.chapter",
+                match=MatchValue(value=filters.chapter),
+            )
+        )
+    if filters.chapter_number is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.chapter_number",
+                match=MatchValue(value=filters.chapter_number),
+            )
+        )
+    if filters.section is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.section",
+                match=MatchValue(value=filters.section),
+            )
+        )
+    if filters.section_number is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.section_number",
+                match=MatchValue(value=filters.section_number),
+            )
+        )
+    if filters.subsection is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.subsection",
+                match=MatchValue(value=filters.subsection),
+            )
+        )
+    if filters.semantic_content_type is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.content_type",
+                match=MatchValue(value=filters.semantic_content_type),
+            )
+        )
+    if filters.structure_type is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.structure_type",
+                match=MatchValue(value=filters.structure_type),
+            )
+        )
 
     if not must_conditions:
         return None

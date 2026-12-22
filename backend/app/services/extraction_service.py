@@ -1,8 +1,10 @@
 """Application service coordinating document parsing and extraction persistence."""
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Optional
 
 from fastapi import status
 
@@ -12,6 +14,11 @@ from app.parsers.parser_factory import get_parser
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.extraction_repository import ExtractionRepository
 from app.schemas.extraction import ExtractionResult
+
+if TYPE_CHECKING:
+    from app.services.document_intelligence_service import DocumentIntelligenceService
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_document_id(document_id: str) -> str:
@@ -33,10 +40,12 @@ class ExtractionService:
         settings: Settings,
         document_repository: DocumentRepository,
         extraction_repository: ExtractionRepository,
+        intelligence_service: Optional["DocumentIntelligenceService"] = None,
     ) -> None:
         self._documents_dir = settings.documents_dir.resolve()
         self._document_repository = document_repository
         self._extraction_repository = extraction_repository
+        self._intelligence_service = intelligence_service
 
     def _resolve_document_file(self, storage_path: str) -> Path:
         resolved = Path(storage_path).resolve()
@@ -84,6 +93,14 @@ class ExtractionService:
         )
 
         saved = self._extraction_repository.save(result)
+        if self._intelligence_service is not None:
+            try:
+                self._intelligence_service.analyze_extraction(saved)
+            except Exception:
+                logger.exception(
+                    "Optional Document Intelligence analysis failed for document_id=%s",
+                    normalized_id,
+                )
         self._document_repository.update_status(normalized_id, "extracted")
         return saved
 

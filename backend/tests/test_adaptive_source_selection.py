@@ -544,3 +544,62 @@ def test_k_streaming_and_sync_consistency(tmp_path: Path) -> None:
     assert len(sync_resp.sources) == len(stream_resp.sources) == 1
     assert sync_resp.context_sufficiency == stream_resp.context_sufficiency
     assert sync_resp.insufficient_context == stream_resp.insufficient_context
+
+
+def test_l_repeated_queries_consistent_and_technical_intro_preserved(tmp_path: Path) -> None:
+    def _score_fn(query, chunk):
+        cl = chunk.content.lower()
+        if "variable is a name" in cl or "chapter 2" in cl:
+            return 2.5
+        if "object-oriented" in cl or "recursion" in cl:
+            return -3.2
+        return 0.5
+
+    settings, client, ret = _setup(tmp_path, score_fn=_score_fn)
+    doc_id = str(uuid.uuid4())
+    _seed(
+        client,
+        settings.qdrant_collection_name,
+        [
+            {
+                "document_id": doc_id,
+                "chunk_index": 1,
+                "vector": _vec(1.0, 0.0),
+                "content": "Think Python 2nd Edition Version 2.4.1 Copyright © 2015 Allen Downey. Permission is granted to copy.",
+                "source_metadata": {"type": "pdf", "page_number": 1},
+            },
+            {
+                "document_id": doc_id,
+                "chunk_index": 2,
+                "vector": _vec(0.95, 0.0),
+                "content": "Chapter 2 Variables, expressions and statements. A variable is a name that refers to a value.",
+                "source_metadata": {"type": "pdf", "page_number": 31},
+            },
+            {
+                "document_id": doc_id,
+                "chunk_index": 3,
+                "vector": _vec(0.85, 0.0),
+                "content": "Object-oriented programming uses classes and methods.",
+                "source_metadata": {"type": "pdf", "page_number": 150},
+            },
+            {
+                "document_id": doc_id,
+                "chunk_index": 4,
+                "vector": _vec(0.85, 0.0),
+                "content": "Recursion calls a function from within itself.",
+                "source_metadata": {"type": "pdf", "page_number": 72},
+            },
+        ],
+    )
+    req = RetrievalSearchRequest(
+        query="What is a variable in Python?",
+        search_mode="hybrid",
+        top_k=5,
+        rerank=True,
+        select_context=True,
+    )
+    r1 = ret.search(req, owner_id="user-1")
+    r2 = ret.search(req, owner_id="user-1")
+    assert [c.chunk_id for c in r1.results] == [c.chunk_id for c in r2.results]
+    assert len(r1.results) == 1
+    assert r1.results[0].source_metadata["page_number"] == 31

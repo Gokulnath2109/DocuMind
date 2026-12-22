@@ -58,15 +58,23 @@ class DocxParser(BaseParser):
                 if not text:
                     continue
                 paragraph_index += 1
+                style_name = (
+                    paragraph.style.name.strip()
+                    if paragraph.style is not None and paragraph.style.name
+                    else None
+                )
+                source_kwargs: Dict[str, Any] = {
+                    "type": "docx",
+                    "block_type": "paragraph",
+                    "paragraph_index": paragraph_index,
+                }
+                if style_name:
+                    source_kwargs["style_name"] = style_name
                 sections.append(
                     ExtractedSection(
                         section_index=len(sections) + 1,
                         content=text,
-                        source=SourceInfo(
-                            type="docx",
-                            block_type="paragraph",
-                            paragraph_index=paragraph_index,
-                        ),
+                        source=SourceInfo(**source_kwargs),
                     )
                 )
             elif isinstance(child, CT_Tbl):

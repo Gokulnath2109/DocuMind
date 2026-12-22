@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     reranker_device: str = "cpu"
     reranker_max_candidates: int = 20
     context_selection_enabled_default: bool = False
+    metadata_aware_retrieval_default: bool = True
     max_context_chunks: int = 5
     max_context_tokens: int = 1500
     max_context_chars: int = 6000
@@ -122,6 +123,11 @@ class Settings(BaseSettings):
     def evaluations_dir(self) -> Path:
         """Directory where RAG evaluation reports are persisted."""
         return self.resolved_storage_dir / "evaluations"
+
+    @property
+    def intelligence_dir(self) -> Path:
+        """Directory where Module 1 Document Intelligence representations are persisted."""
+        return self.resolved_storage_dir / "intelligence"
 
     @property
     def resolved_qdrant_path(self) -> Path:

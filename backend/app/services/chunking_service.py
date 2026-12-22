@@ -2,19 +2,26 @@
 
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import status
 
 from app.core.chunker import DocumentChunker
 from app.core.config import Settings
 from app.core.exceptions import AppError
+from app.core.structure_aware_chunker import (
+    StructureAwareChunker,
+    validate_and_summarize_chunks,
+)
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.extraction_repository import ExtractionRepository
+from app.repositories.intelligence_repository import JsonDocumentIntelligenceRepository
 from app.schemas.chunk import (
     ChunkConfigRequest,
     ChunkingConfig,
     ChunkingResult,
+    ChunkingSummary,
     ChunkRecord,
 )
 
@@ -39,11 +46,13 @@ class ChunkingService:
         document_repository: DocumentRepository,
         extraction_repository: ExtractionRepository,
         chunk_repository: ChunkRepository,
+        intelligence_repository: Optional[JsonDocumentIntelligenceRepository] = None,
     ) -> None:
         self._settings = settings
         self._document_repository = document_repository
         self._extraction_repository = extraction_repository
         self._chunk_repository = chunk_repository
+        self._intelligence_repository = intelligence_repository
 
     def _resolve_config(self, override: ChunkConfigRequest | None) -> ChunkingConfig:
         chunk_size = (
@@ -77,7 +86,30 @@ class ChunkingService:
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
-        return ChunkingConfig(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        strategy = (
+            override.strategy
+            if override and override.strategy in {"structure_aware", "fixed"}
+            else "structure_aware"
+        )
+        min_tokens = (
+            override.min_chunk_tokens
+            if override and override.min_chunk_tokens is not None
+            else min(80, chunk_size)
+        )
+        include_heading = (
+            override.include_heading_context
+            if override and override.include_heading_context is not None
+            else True
+        )
+
+        return ChunkingConfig(
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            strategy=strategy,
+            min_chunk_tokens=min_tokens,
+            target_chunk_tokens=chunk_size,
+            include_heading_context=include_heading,
+        )
 
     def chunk_document(
         self,
@@ -107,8 +139,44 @@ class ChunkingService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
 
-        chunker = DocumentChunker(config)
-        chunks = chunker.chunk_extraction(extraction)
+        structured_doc = (
+            self._intelligence_repository.get_by_document_id(normalized_id)
+            if self._intelligence_repository is not None
+            else None
+        )
+        use_structure_aware = (
+            config.strategy == "structure_aware"
+            and structured_doc is not None
+            and bool(structured_doc.blocks)
+            and extraction.file_type not in {"csv", "excel"}
+        )
+
+        if use_structure_aware:
+            assert structured_doc is not None
+            chunks = StructureAwareChunker(config).chunk_structured_document(
+                structured_doc=structured_doc,
+                extraction=extraction,
+                owner_id=record.owner_id,
+            )
+            if not chunks:
+                chunks = DocumentChunker(config).chunk_extraction(extraction)
+                effective_strategy = "fixed"
+            else:
+                effective_strategy = "structure_aware"
+        else:
+            chunks = DocumentChunker(config).chunk_extraction(extraction)
+            for c in chunks:
+                c.owner_id = record.owner_id
+                c.chunking_strategy = "fixed"
+                c.source_metadata.setdefault("chunking_strategy", "fixed")
+            effective_strategy = "fixed"
+
+        summary = validate_and_summarize_chunks(
+            chunks,
+            strategy=effective_strategy,
+            min_chunk_tokens=config.min_chunk_tokens,
+            max_chunk_tokens=config.chunk_size,
+        )
 
         result = ChunkingResult(
             document_id=normalized_id,
@@ -119,6 +187,7 @@ class ChunkingService:
             config=config,
             total_chunks=len(chunks),
             chunks=chunks,
+            summary=summary,
         )
 
         saved = self._chunk_repository.save(result)
@@ -144,6 +213,20 @@ class ChunkingService:
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         return chunking_result
+
+    def get_summary(self, document_id: str) -> Optional[ChunkingSummary]:
+        """Return ChunkingSummary for a document if persisted chunks exist."""
+        chunking_result = self._chunk_repository.get_by_document_id(document_id)
+        if chunking_result is None:
+            return None
+        if chunking_result.summary is not None:
+            return chunking_result.summary
+        return validate_and_summarize_chunks(
+            chunking_result.chunks,
+            strategy=chunking_result.config.strategy,
+            min_chunk_tokens=chunking_result.config.min_chunk_tokens,
+            max_chunk_tokens=chunking_result.config.chunk_size,
+        )
 
     def get_chunk_by_id(self, document_id: str, chunk_id: str) -> ChunkRecord:
         """Retrieve a single chunk and its metadata by chunk ID."""

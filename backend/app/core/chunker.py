@@ -38,6 +38,7 @@ def _build_md_header(headers: List[str]) -> Tuple[str, str]:
 
 def _aggregate_source_metadata(
     refs: List[ChunkSourceReference],
+    page_weights: Dict[int, int] | None = None,
 ) -> Dict[str, Any]:
     """Build a concise summary of source locations from contributing sections."""
     if not refs:
@@ -54,7 +55,14 @@ def _aggregate_source_metadata(
         pages = sorted({r.source["page_number"] for r in refs if "page_number" in r.source})
         if pages:
             meta["page_numbers"] = pages
-            meta["page_number"] = pages[0]
+            if page_weights:
+                dominant_page = max(
+                    pages,
+                    key=lambda p: (page_weights.get(p, 0), -p),
+                )
+                meta["page_number"] = dominant_page
+            else:
+                meta["page_number"] = pages[0]
     elif doc_type == "docx":
         para_indices = [
             r.source["paragraph_index"]
@@ -314,10 +322,15 @@ class DocumentChunker:
             content = "\n\n".join(u.text for u in items)
             seen_sections: set[int] = set()
             refs: List[ChunkSourceReference] = []
+            page_weights: Dict[int, int] = {}
             for u in items:
                 if u.ref.section_index not in seen_sections:
                     seen_sections.add(u.ref.section_index)
                     refs.append(u.ref)
+                page_no = u.ref.source.get("page_number")
+                if isinstance(page_no, int):
+                    weight = u.tokens if u.tokens > 0 else len(u.text)
+                    page_weights[page_no] = page_weights.get(page_no, 0) + weight
 
             records.append(
                 ChunkRecord(
@@ -327,7 +340,9 @@ class DocumentChunker:
                     content=content,
                     token_count=estimate_token_count(content),
                     content_type="text",
-                    source_metadata=_aggregate_source_metadata(refs),
+                    source_metadata=_aggregate_source_metadata(
+                        refs, page_weights=page_weights
+                    ),
                     contributing_sections=refs,
                     created_at=created_at,
                 )

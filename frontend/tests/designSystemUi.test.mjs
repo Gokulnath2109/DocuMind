@@ -35,6 +35,7 @@ function loadJsxComponent(relPath, mocks = {}) {
 
 const { BackendStatusBadge } = loadJsxComponent('../src/components/BackendStatusBadge.jsx');
 const { AppShell } = loadJsxComponent('../src/components/AppShell.jsx');
+const { DocumentDetailsModal } = loadJsxComponent('../src/components/DocumentDetailsModal.jsx');
 const { SettingsView } = loadJsxComponent('../src/components/SettingsView.jsx', {
   './BackendStatusBadge': { BackendStatusBadge },
 });
@@ -132,4 +133,65 @@ test('DashboardView renders all six required sections cleanly', () => {
   assert.equal(html.includes('Retrieval Insights'), true);
   assert.equal(html.includes('ml_book.pdf'), true);
   assert.equal(html.includes('ML Fundamentals'), true);
+});
+
+test('DocumentDetailsModal renders Document Intelligence summary when present', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(DocumentDetailsModal, {
+      document: {
+        document_id: 'doc-1',
+        original_filename: 'py_book.pdf',
+        stored_filename: 'doc-1.pdf',
+        file_extension: '.pdf',
+        mime_type: 'application/pdf',
+        file_size: 2048,
+        processing_status: 'indexed',
+        upload_timestamp: '2026-12-20T10:00:00Z',
+        intelligence: {
+          document_id: 'doc-1',
+          document_title: 'Think Python',
+          document_type: 'pdf',
+          analyzed_at: '2026-12-20T10:01:00Z',
+          total_chapters: 19,
+          total_sections: 84,
+          total_blocks: 310,
+          content_type_distribution: { definition: 24, explanation: 180 },
+          structure_type_distribution: { paragraph: 200 },
+          quality_warning_count: 1,
+          quality_error_count: 0,
+          pages_with_issues: [13],
+          quality_issues: [
+            {
+              severity: 'warning',
+              issue_type: 'navigation_only_page',
+              message: 'Detected 1 navigation-only page.',
+              page_numbers: [13],
+              block_indices: [],
+            },
+          ],
+        },
+        chunking: {
+          chunking_strategy: 'structure_aware',
+          total_chunks: 42,
+          avg_token_count: 215.5,
+          min_token_count: 88,
+          max_token_count: 345,
+          tiny_chunk_count: 0,
+          oversized_chunk_count: 0,
+          semantic_groups: { explanation: 28, code_example: 14 },
+          warnings: [],
+        },
+      },
+      onClose: () => {},
+    })
+  );
+  assert.equal(html.includes('Document Intelligence'), true);
+  assert.equal(html.includes('Think Python'), true);
+  assert.equal(html.includes('19 chapters'), true);
+  assert.equal(html.includes('310 classified blocks'), true);
+  assert.equal(html.includes('definition: 24'), true);
+  assert.equal(html.includes('Structure-Aware Chunking'), true);
+  assert.equal(html.includes('42 chunks'), true);
+  assert.equal(html.includes('215.5 tokens'), true);
+  assert.equal(html.includes('code_example: 14'), true);
 });

@@ -1,0 +1,150 @@
+"""Module 3: Metadata-aware scoring, reranking blending, and transparency helpers."""
+
+import re
+from typing import Any, Dict, List, Sequence, Tuple
+
+from app.core.query_understanding import QueryMetadataIntent
+from app.schemas.retrieval import RetrievedChunk
+
+_WORD_RE = re.compile(r"[a-zA-Z0-9_]+")
+_STOPWORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for",
+    "of", "and", "or", "with", "by", "from", "what", "which", "who", "how", "why",
+    "chapter", "section", "page", "explain", "define", "example", "code", "show",
+}
+
+
+def _meaningful_terms(text: str) -> set[str]:
+    return {
+        w.lower()
+        for w in _WORD_RE.findall(text)
+        if len(w) >= 2 and w.lower() not in _STOPWORDS
+    }
+
+
+def compute_metadata_alignment(
+    chunk: RetrievedChunk,
+    query: str,
+    intent: QueryMetadataIntent,
+) -> Tuple[float, Dict[str, Any]]:
+    """Compute explainable metadata alignment score in [0.0, 1.0] and matched signals."""
+    meta = chunk.source_metadata or {}
+    score = 0.0
+    signals: List[str] = []
+
+    chunk_ch = meta.get("chapter")
+    chunk_ch_num = meta.get("chapter_number")
+    chunk_sec = meta.get("section")
+    chunk_sec_num = meta.get("section_number")
+    chunk_sub = meta.get("subsection")
+    chunk_sub_num = meta.get("subsection_number")
+    chunk_ct = meta.get("content_type")
+    chunk_st = meta.get("structure_type")
+    heading_path = meta.get("heading_path")
+    chunk_page = meta.get("page_number")
+    chunk_pages = meta.get("page_numbers") or []
+
+    # 1. Explicit chapter / section / subsection / page matches
+    if intent.explicit_chapter_number is not None and str(chunk_ch_num or "") == str(
+        intent.explicit_chapter_number
+    ):
+        score += 0.35
+        signals.append("chapter_number_match")
+    elif intent.explicit_chapter and chunk_ch and intent.explicit_chapter.lower() in str(chunk_ch).lower():
+        score += 0.35
+        signals.append("chapter_match")
+
+    if intent.explicit_subsection_number is not None and str(chunk_sub_num or "") == str(
+        intent.explicit_subsection_number
+    ):
+        score += 0.35
+        signals.append("subsection_number_match")
+    elif intent.explicit_section_number is not None and str(chunk_sec_num or "") == str(
+        intent.explicit_section_number
+    ):
+        score += 0.35
+        signals.append("section_number_match")
+    elif intent.explicit_section and chunk_sec and intent.explicit_section.lower() in str(chunk_sec).lower():
+        score += 0.35
+        signals.append("section_match")
+
+    if intent.explicit_page_number is not None:
+        if chunk_page == intent.explicit_page_number or intent.explicit_page_number in chunk_pages:
+            score += 0.25
+            signals.append("page_match")
+
+    # 2. Heading-path lexical overlap with query
+    if heading_path:
+        q_terms = _meaningful_terms(query)
+        h_terms = _meaningful_terms(str(heading_path))
+        if q_terms and h_terms:
+            overlap = len(q_terms & h_terms) / len(q_terms)
+            if overlap > 0.0:
+                score += min(0.20, 0.20 * overlap)
+                signals.append("heading_path_overlap")
+
+    # 3. Content-type alignment (explicit filter > inferred intent)
+    if intent.explicit_semantic_content_type and chunk_ct == intent.explicit_semantic_content_type:
+        score += 0.20
+        signals.append("explicit_content_type_match")
+    elif chunk_ct and chunk_ct in intent.inferred_content_types:
+        idx = intent.inferred_content_types.index(chunk_ct)
+        score += 0.15 if idx == 0 else 0.08
+        signals.append(f"inferred_content_type:{chunk_ct}")
+
+    # 4. Structure-type alignment
+    if intent.explicit_structure_type and chunk_st == intent.explicit_structure_type:
+        score += 0.15
+        signals.append("explicit_structure_type_match")
+    elif chunk_st and chunk_st in intent.inferred_structure_types:
+        score += 0.10
+        signals.append(f"inferred_structure_type:{chunk_st}")
+
+    bounded = round(min(1.0, score), 4)
+    matched_info = {
+        k: v
+        for k, v in {
+            "chapter": chunk_ch,
+            "section": chunk_sec,
+            "subsection": chunk_sub,
+            "heading_path": heading_path,
+            "content_type": chunk_ct,
+            "structure_type": chunk_st,
+            "page_number": chunk_page,
+            "signals": signals or None,
+        }.items()
+        if v is not None
+    }
+    return bounded, matched_info
+
+
+def apply_metadata_reranking(
+    chunks: Sequence[RetrievedChunk],
+    query: str,
+    intent: QueryMetadataIntent,
+    max_bonus: float = 0.10,
+) -> List[RetrievedChunk]:
+    """Apply controlled metadata bonus without promoting irrelevant candidates."""
+    if not chunks:
+        return []
+
+    scored: List[Tuple[float, RetrievedChunk]] = []
+    for rank_idx, chunk in enumerate(chunks):
+        meta_score, matched_info = compute_metadata_alignment(chunk, query, intent)
+        base_signal = (
+            chunk.rerank_score
+            if chunk.rerank_score is not None
+            else (chunk.rrf_score if chunk.rrf_score is not None else chunk.similarity_score)
+        )
+        # Preserve original rank stability when metadata score is 0; add small bounded bonus
+        combined = float(base_signal) + (max_bonus * meta_score) - (rank_idx * 1e-6)
+        updated = chunk.model_copy(
+            update={
+                "metadata_score": meta_score,
+                "matched_metadata": matched_info,
+            }
+        )
+        scored.append((combined, updated))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored]

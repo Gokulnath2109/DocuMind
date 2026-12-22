@@ -16,6 +16,7 @@ from app.repositories.chunk_repository import JsonChunkRepository
 from app.repositories.document_repository import SqlAlchemyDocumentRepository
 from app.repositories.embedding_repository import JsonEmbeddingRepository
 from app.repositories.extraction_repository import JsonExtractionRepository
+from app.repositories.intelligence_repository import JsonDocumentIntelligenceRepository
 from app.repositories.qdrant_repository import (
     QdrantVectorRepository,
     get_cached_qdrant_client,
@@ -29,10 +30,12 @@ from app.schemas.document import (
     DocumentUploadCancelResponse,
     DocumentUploadResponse,
 )
+from app.schemas.document_intelligence import StructuredDocument
 from app.schemas.embedding import (
     DocumentEmbeddingsResponse,
     EmbedDocumentResponse,
 )
+from app.services.document_intelligence_service import DocumentIntelligenceService
 from app.schemas.extraction import ExtractionResult
 from app.schemas.vector_index import (
     DocumentIndexDeleteResponse,
@@ -98,10 +101,20 @@ def get_document_service(
     )
 
 
+def get_intelligence_service(
+    settings: Settings = Depends(get_settings),
+) -> DocumentIntelligenceService:
+    """Dependency provider for DocumentIntelligenceService."""
+    return DocumentIntelligenceService(
+        repository=JsonDocumentIntelligenceRepository(settings.intelligence_dir)
+    )
+
+
 def get_extraction_service(
     settings: Settings = Depends(get_settings),
     current_user: UserModel = Depends(get_current_user),
     session: Session = Depends(get_db_session),
+    intelligence_service: DocumentIntelligenceService = Depends(get_intelligence_service),
 ) -> ExtractionService:
     """Dependency provider for ExtractionService."""
     return ExtractionService(
@@ -110,6 +123,7 @@ def get_extraction_service(
             session, owner_id=current_user.id
         ),
         extraction_repository=JsonExtractionRepository(settings.extractions_dir),
+        intelligence_service=intelligence_service,
     )
 
 
@@ -126,6 +140,9 @@ def get_chunking_service(
         ),
         extraction_repository=JsonExtractionRepository(settings.extractions_dir),
         chunk_repository=JsonChunkRepository(settings.chunks_dir),
+        intelligence_repository=JsonDocumentIntelligenceRepository(
+            settings.intelligence_dir
+        ),
     )
 
 
@@ -304,6 +321,19 @@ async def process_document(
     return await run_in_threadpool(service.process_document, document_id)
 
 
+@router.post(
+    "/{document_id}/reprocess",
+    response_model=DocumentProcessResponse,
+    summary="Safely Reprocess Document With Structure-Aware Chunking",
+)
+async def reprocess_document(
+    document_id: str,
+    service: DocumentIngestionService = Depends(get_document_ingestion_service),
+) -> DocumentProcessResponse:
+    """Safely regenerate chunks, embeddings, and Qdrant index for an owned document."""
+    return await run_in_threadpool(service.reprocess_document, document_id)
+
+
 @router.get(
     "",
     response_model=DocumentListResponse,
@@ -324,9 +354,43 @@ async def list_documents(
 async def get_document(
     document_id: str,
     service: DocumentService = Depends(get_document_service),
+    intelligence_service: DocumentIntelligenceService = Depends(get_intelligence_service),
+    chunking_service: ChunkingService = Depends(get_chunking_service),
 ) -> DocumentResponse:
-    """Return metadata for a specific document."""
-    return service.get_document(document_id)
+    """Return metadata and optional Document Intelligence / Chunking summaries for a specific document."""
+    doc = service.get_document(document_id)
+    updates = {}
+    summary = intelligence_service.get_summary(doc.document_id)
+    if summary is not None:
+        updates["intelligence"] = summary
+    chunking_summary = chunking_service.get_summary(doc.document_id)
+    if chunking_summary is not None:
+        updates["chunking"] = chunking_summary
+    if updates:
+        return doc.model_copy(update=updates)
+    return doc
+
+
+@router.get(
+    "/{document_id}/intelligence",
+    response_model=StructuredDocument,
+    summary="Get Document Intelligence Representation",
+)
+async def get_document_intelligence(
+    document_id: str,
+    service: DocumentService = Depends(get_document_service),
+    intelligence_service: DocumentIntelligenceService = Depends(get_intelligence_service),
+) -> StructuredDocument:
+    """Return full structured document intelligence representation for an owned document."""
+    doc = service.get_document(document_id)
+    structured = intelligence_service.get_structured_document(doc.document_id)
+    if structured is None:
+        raise AppError(
+            code="INTELLIGENCE_NOT_FOUND",
+            message=f"No document intelligence representation found for document '{doc.document_id}'.",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    return structured
 
 
 @router.get(
@@ -354,10 +418,15 @@ async def get_document_file(
 )
 async def delete_document(
     document_id: str,
+    settings: Settings = Depends(get_settings),
     service: DocumentService = Depends(get_document_service),
 ) -> DocumentDeleteResponse:
-    """Delete a stored document and its metadata."""
-    return service.delete_document(document_id)
+    """Delete a stored document, its metadata, and its intelligence artifact."""
+    result = service.delete_document(document_id)
+    JsonDocumentIntelligenceRepository(settings.intelligence_dir).delete_by_document_id(
+        result.document_id
+    )
+    return result
 
 
 @router.post(

@@ -2,6 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import { getDocumentFileUrl } from '../services/documentService';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
+export function extractCitedSourceNumbers(text) {
+  const cited = new Set();
+  if (!text) return cited;
+  const regex = /\[Source\s+(\d+)\]/gi;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    const num = Number.parseInt(match[1], 10);
+    if (Number.isFinite(num)) cited.add(num);
+  }
+  return cited;
+}
+
 function getCitationPageNumber(meta) {
   if (!meta) return null;
   if (meta.page_number != null) return meta.page_number;
@@ -11,11 +23,17 @@ function getCitationPageNumber(meta) {
   return null;
 }
 
-function formatCitationLocation(meta) {
+export function formatCitationLocation(meta) {
   if (!meta) return '';
   const parts = [];
   if (meta.type) parts.push(meta.type.toUpperCase());
-  if (meta.page_number != null) parts.push(`Page ${meta.page_number}`);
+  if (Array.isArray(meta.page_numbers) && meta.page_numbers.length > 1) {
+    const minP = Math.min(...meta.page_numbers);
+    const maxP = Math.max(...meta.page_numbers);
+    parts.push(minP !== maxP ? `Pages ${minP}–${maxP}` : `Page ${minP}`);
+  } else if (meta.page_number != null) {
+    parts.push(`Page ${meta.page_number}`);
+  }
   if (meta.slide_number != null) parts.push(`Slide ${meta.slide_number}`);
   if (meta.sheet_name) parts.push(`Sheet: ${meta.sheet_name}`);
   if (meta.line_start != null) {
@@ -49,6 +67,7 @@ export function ChatPanel({
   const [rerank, setRerank] = useState(defaultPrefs?.rerank ?? true);
   const [selectedDocumentId, setSelectedDocumentId] = useState('');
   const [expandedSources, setExpandedSources] = useState({});
+  const [expandedChunks, setExpandedChunks] = useState({});
   const [citationNotice, setCitationNotice] = useState(null);
   const messagesEndRef = useRef(null);
 
@@ -58,6 +77,10 @@ export function ChatPanel({
 
   const toggleSources = (messageId) => {
     setExpandedSources((prev) => ({ ...prev, [messageId]: !prev[messageId] }));
+  };
+
+  const toggleChunkExcerpt = (chunkId) => {
+    setExpandedChunks((prev) => ({ ...prev, [chunkId]: !prev[chunkId] }));
   };
 
   const indexedDocuments = documents.filter(
@@ -342,64 +365,109 @@ export function ChatPanel({
                   )}
                 </div>
 
-                {!isUser && msg.sources && msg.sources.length > 0 && (
-                  <div className="chat-citations">
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--xs"
-                      onClick={() => toggleSources(msg.message_id)}
-                    >
-                      {showSources
-                        ? `Hide Sources (${msg.sources.length})`
-                        : `View Sources (${msg.sources.length})`}
-                    </button>
+                {!isUser && msg.sources && msg.sources.length > 0 && (() => {
+                  const citedNumbers = extractCitedSourceNumbers(msg.content);
+                  const citedCount = msg.sources.filter((s) =>
+                    citedNumbers.has(s.source_number)
+                  ).length;
 
-                    {showSources && (
-                      <ul className="chat-citations__list">
-                        {msg.sources.map((src) => {
-                          const pageNo = getCitationPageNumber(src.source_metadata);
-                          const isPdf =
-                            !src.source_metadata?.type ||
-                            src.source_metadata.type.toLowerCase() === 'pdf';
-                          return (
-                            <li key={src.chunk_id} className="chat-citations__item">
-                              <div className="chat-citations__header">
-                                <button
-                                  type="button"
-                                  className="chat-citations__link chat-inline-cite--btn"
-                                  onClick={() => handleOpenCitation(src)}
-                                >
-                                  <strong>[Source {src.source_number}]</strong>
-                                </button>
-                                <span>
-                                  {formatCitationLocation(src.source_metadata)}
-                                </span>
-                                <span>
-                                  Score: {src.similarity_score.toFixed(3)}
-                                </span>
-                                <button
-                                  type="button"
-                                  className="btn btn--ghost btn--xs"
-                                  onClick={() => handleOpenCitation(src)}
-                                >
-                                  {isPdf && pageNo != null
-                                    ? `Open PDF (Page ${pageNo})`
-                                    : 'Open Document'}
-                                </button>
-                              </div>
-                              <div className="chat-citations__ids">
-                                Doc: {src.document_id} · Chunk: {src.chunk_id}
-                              </div>
-                              <p className="chat-citations__preview">
-                                {src.content_preview}
-                              </p>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                )}
+                  return (
+                    <div className="chat-citations">
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--xs"
+                        onClick={() => toggleSources(msg.message_id)}
+                      >
+                        {showSources
+                          ? `Hide Retrieved Context (${msg.sources.length})`
+                          : `Retrieved Context (${msg.sources.length}${
+                              citedCount > 0 ? ` · ${citedCount} cited` : ''
+                            })`}
+                      </button>
+
+                      {showSources && (
+                        <ul className="chat-citations__list">
+                          {msg.sources.map((src) => {
+                            const pageNo = getCitationPageNumber(src.source_metadata);
+                            const isPdf =
+                              !src.source_metadata?.type ||
+                              src.source_metadata.type.toLowerCase() === 'pdf';
+                            const isCited = citedNumbers.has(src.source_number);
+                            const hasFullContent =
+                              typeof src.content === 'string' &&
+                              src.content.length > (src.content_preview?.length || 0);
+                            const isChunkExpanded = Boolean(expandedChunks[src.chunk_id]);
+
+                            return (
+                              <li key={src.chunk_id} className="chat-citations__item">
+                                <div className="chat-citations__header">
+                                  <button
+                                    type="button"
+                                    className="chat-citations__link chat-inline-cite--btn"
+                                    onClick={() => handleOpenCitation(src)}
+                                  >
+                                    <strong>[Source {src.source_number}]</strong>
+                                  </button>
+                                  <span
+                                    className={
+                                      isCited
+                                        ? 'chat-badge chat-badge--info'
+                                        : 'chat-badge'
+                                    }
+                                  >
+                                    {isCited ? 'Cited' : 'Retrieved · Uncited'}
+                                  </span>
+                                  <span>
+                                    {formatCitationLocation(src.source_metadata)}
+                                  </span>
+                                  {(src.source_metadata?.section || src.source_metadata?.chapter) && (
+                                    <span className="chat-badge">
+                                      {src.source_metadata.section || src.source_metadata.chapter}
+                                    </span>
+                                  )}
+                                  {src.source_metadata?.content_type && (
+                                    <span className="chat-badge">
+                                      {src.source_metadata.content_type}
+                                    </span>
+                                  )}
+                                  <span>
+                                    Score: {src.similarity_score.toFixed(3)}
+                                  </span>
+                                  {hasFullContent && (
+                                    <button
+                                      type="button"
+                                      className="btn btn--ghost btn--xs"
+                                      onClick={() => toggleChunkExcerpt(src.chunk_id)}
+                                    >
+                                      {isChunkExpanded ? 'Show Preview' : 'Show Full Excerpt'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn--ghost btn--xs"
+                                    onClick={() => handleOpenCitation(src)}
+                                  >
+                                    {isPdf && pageNo != null
+                                      ? `Open PDF (Page ${pageNo})`
+                                      : 'Open Document'}
+                                  </button>
+                                </div>
+                                <div className="chat-citations__ids">
+                                  Doc: {src.document_id} · Chunk: {src.chunk_id}
+                                </div>
+                                <p className="chat-citations__preview">
+                                  {isChunkExpanded && hasFullContent
+                                    ? src.content
+                                    : src.content_preview}
+                                </p>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })

@@ -362,6 +362,7 @@ export function DashboardView({
                   {latestEval.dataset_id}
                 </span>
                 <div className="insights-badges">
+                  <span className="chat-badge">Metadata-Aware</span>
                   <span className="chat-badge chat-badge--info">
                     Recall@5 {pct(recallVal)}
                   </span>

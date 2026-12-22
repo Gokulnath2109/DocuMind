@@ -8,8 +8,8 @@ _INDEX_LINE_RE = re.compile(r"^[^.\n]{1,60},\s*\d+(?:\s*,\s*\d+)+\s*$")
 _TOC_LINE_RE = re.compile(r"^(?:\d+(?:\.\d+)*|[A-Z]\.?\d*)\s+.{2,80}\s+\d{1,4}\s*$")
 _FRONT_MATTER_RE = re.compile(
     r"\b(?:table\s+of\s+contents|all\s+rights\s+reserved|isbn\b|copyright\s*[©(c)]|"
-    r"not\s+for\s+re-?distribution|printed\s+in|first\s+edition|second\s+edition|third\s+edition|"
-    r"version\s+\d+\.\d+\.\d+)\b",
+    r"not\s+for\s+re-?distribution|printed\s+in|(?:\d+(?:st|nd|rd|th)|first|second|third)\s+edition|"
+    r"permission\s+is\s+granted\s+to\s+copy|creative\s+commons|version\s+\d+\.\d+\.\d+)\b",
     re.IGNORECASE,
 )
 _PREFACE_HEADING_RE = re.compile(
@@ -19,11 +19,12 @@ _PREFACE_HEADING_RE = re.compile(
 _PREFACE_PHRASES_RE = re.compile(
     r"\b(?:how\s+this\s+book\s+came\s+to\s+be|thank\s+you\s+to|helpful\s+suggestions|"
     r"i\s+would\s+like\s+to\s+thank|special\s+thanks|worked\s+on\s+this\s+edition|"
-    r"corrections\s+and\s+suggestions|dedicated\s+to)\b",
+    r"corrections\s+and\s+suggestions|dedicated\s+to|i\s+decided\s+to\s+write\s+my\s+own\s+book|"
+    r"my\s+goals\s+were|first\s+day\s+of\s+classes|taught\s+this\s+class)\b",
     re.IGNORECASE,
 )
 _TECHNICAL_SIGNAL_RE = re.compile(
-    r"(?:>>>|\bdef\s+\w+\s*\(|\bclass\s+\w+|\breturn\b|\bimport\s+\w+|\bassignment\s+statement\b|"
+    r"(?:>>>|\bdef\s+\w+\s*\(|\bclass\s+\w+\s*[:(]|\bimport\s+\w+\b|\bassignment\s+statement\b|"
     r"\bvariable\s+is\b|\bexpression\s+is\b|\bfunction\s+is\b)",
     re.IGNORECASE,
 )
@@ -88,9 +89,11 @@ def is_boilerplate_chunk(
         return True
 
     # Front-matter title / copyright / colophon pages
-    if _FRONT_MATTER_RE.search(content) and not has_technical:
+    front_matches = _FRONT_MATTER_RE.findall(content)
+    if front_matches and not has_technical:
+        page_num = (source_metadata or {}).get("page_number")
         sentence_endings = len(re.findall(r"[.!?]\s+", content))
-        if sentence_endings <= 6:
+        if len(front_matches) >= 2 or (page_num is not None and page_num <= 5) or sentence_endings <= 6:
             return True
 
     return False
