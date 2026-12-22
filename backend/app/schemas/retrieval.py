@@ -18,6 +18,7 @@ class RetrievalFilters(BaseModel):
     section: Optional[str] = None
     section_number: Optional[str] = None
     subsection: Optional[str] = None
+    subsection_number: Optional[str] = None
     semantic_content_type: Optional[str] = None
     structure_type: Optional[str] = None
 

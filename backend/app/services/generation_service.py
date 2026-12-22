@@ -376,15 +376,25 @@ class GenerationService:
         )
 
         if not chunks:
+            mc = retrieval_resp.metadata_constraints or {}
+            explicit_mc = mc.get("explicit") or {}
+            if mc.get("no_matching_content") and explicit_mc:
+                constraint_desc = ", ".join(f"{k}={v}" for k, v in explicit_mc.items())
+                answer_text = (
+                    f"{INSUFFICIENT_CONTEXT_ANSWER} "
+                    f"No matching indexed content was found for the requested constraint ({constraint_desc})."
+                )
+                warn_msg = f"No matching document chunks were retrieved for constraint: {constraint_desc}."
+            else:
+                answer_text = INSUFFICIENT_CONTEXT_ANSWER
+                warn_msg = "No matching document chunks were retrieved for this question."
             return GenerationResponse(
                 question=request.question,
-                answer=INSUFFICIENT_CONTEXT_ANSWER,
+                answer=answer_text,
                 status="insufficient_context",
                 context_sufficiency="insufficient",
                 insufficient_context=True,
-                warnings=[
-                    "No matching document chunks were retrieved for this question."
-                ],
+                warnings=[warn_msg],
                 sources=[],
                 retrieval_metadata=retrieval_meta,
                 generation_metadata=default_gen_meta,
@@ -587,6 +597,18 @@ class GenerationService:
         )
 
         if not chunks:
+            mc = retrieval_resp.metadata_constraints or {}
+            explicit_mc = mc.get("explicit") or {}
+            if mc.get("no_matching_content") and explicit_mc:
+                constraint_desc = ", ".join(f"{k}={v}" for k, v in explicit_mc.items())
+                answer_text = (
+                    f"{INSUFFICIENT_CONTEXT_ANSWER} "
+                    f"No matching indexed content was found for the requested constraint ({constraint_desc})."
+                )
+                warn_msg = f"No matching document chunks were retrieved for constraint: {constraint_desc}."
+            else:
+                answer_text = INSUFFICIENT_CONTEXT_ANSWER
+                warn_msg = "No matching document chunks were retrieved for this question."
             yield {
                 "type": "metadata",
                 "sources": [],
@@ -594,18 +616,16 @@ class GenerationService:
                 "provider": provider.provider_name,
                 "model": provider.model_name,
             }
-            yield {"type": "chunk", "delta": INSUFFICIENT_CONTEXT_ANSWER}
+            yield {"type": "chunk", "delta": answer_text}
             yield {
                 "type": "complete",
                 "response": GenerationResponse(
                     question=request.question,
-                    answer=INSUFFICIENT_CONTEXT_ANSWER,
+                    answer=answer_text,
                     status="insufficient_context",
                     context_sufficiency="insufficient",
                     insufficient_context=True,
-                    warnings=[
-                        "No matching document chunks were retrieved for this question."
-                    ],
+                    warnings=[warn_msg],
                     sources=[],
                     retrieval_metadata=retrieval_meta,
                     generation_metadata=default_gen_meta,

@@ -6,10 +6,21 @@ from typing import Any, Dict, List, Optional
 
 from app.schemas.retrieval import RetrievalFilters
 
+_WORD_NUMBERS: Dict[str, str] = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
+}
 _CHAPTER_REF_RE = re.compile(
-    r"\b(?:chapter|ch\.?)\s+(\d+|[ivxlcdm]+)\b", re.IGNORECASE
+    r"\b(?:chapter|ch\.?)\s+(\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b",
+    re.IGNORECASE,
 )
-_SUBSECTION_REF_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
+_SUBSECTION_REF_RE = re.compile(
+    r"\b(?:subsection|subsec\.?)?\s*(\d+\.\d+\.\d+)\b", re.IGNORECASE
+)
 _SECTION_REF_RE = re.compile(
     r"\b(?:section|sec\.?)?\s*(\d+\.\d+)\b", re.IGNORECASE
 )
@@ -122,6 +133,9 @@ def parse_query_intent(
         if explicit_filters.subsection is not None:
             intent.explicit_subsection = explicit_filters.subsection
             intent.constraint_sources["subsection"] = "explicit_filter"
+        if explicit_filters.subsection_number is not None:
+            intent.explicit_subsection_number = explicit_filters.subsection_number
+            intent.constraint_sources["subsection_number"] = "explicit_filter"
         if explicit_filters.page_number is not None:
             intent.explicit_page_number = explicit_filters.page_number
             intent.constraint_sources["page_number"] = "explicit_filter"
@@ -136,7 +150,8 @@ def parse_query_intent(
     if intent.explicit_chapter_number is None and intent.explicit_chapter is None:
         m_ch = _CHAPTER_REF_RE.search(query)
         if m_ch:
-            intent.explicit_chapter_number = m_ch.group(1)
+            raw_ch = m_ch.group(1).lower()
+            intent.explicit_chapter_number = _WORD_NUMBERS.get(raw_ch, m_ch.group(1))
             intent.constraint_sources["chapter_number"] = "explicit_query"
 
     if intent.explicit_subsection_number is None and intent.explicit_subsection is None:

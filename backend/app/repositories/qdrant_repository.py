@@ -210,6 +210,13 @@ def _build_search_filter(
                 match=MatchValue(value=filters.subsection),
             )
         )
+    if filters.subsection_number is not None:
+        must_conditions.append(
+            FieldCondition(
+                key="source_metadata.subsection_number",
+                match=MatchValue(value=filters.subsection_number),
+            )
+        )
     if filters.semantic_content_type is not None:
         must_conditions.append(
             FieldCondition(

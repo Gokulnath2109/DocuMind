@@ -139,6 +139,7 @@ class RetrievalService:
             section=_clean_opt(filters.section),
             section_number=_clean_opt(filters.section_number),
             subsection=_clean_opt(filters.subsection),
+            subsection_number=_clean_opt(filters.subsection_number),
             semantic_content_type=_clean_opt(filters.semantic_content_type),
             structure_type=_clean_opt(filters.structure_type),
         )
@@ -155,6 +156,7 @@ class RetrievalService:
                 normalized.section,
                 normalized.section_number,
                 normalized.subsection,
+                normalized.subsection_number,
                 normalized.semantic_content_type,
                 normalized.structure_type,
             )
@@ -314,6 +316,9 @@ class RetrievalService:
                 if base.section_number is None and base.section is None and intent.explicit_section_number:
                     base.section_number = intent.explicit_section_number
                     parsed_filter_applied = True
+                if base.subsection_number is None and base.subsection is None and intent.explicit_subsection_number:
+                    base.subsection_number = intent.explicit_subsection_number
+                    parsed_filter_applied = True
                 if base.page_number is None and intent.explicit_page_number:
                     base.page_number = intent.explicit_page_number
                     parsed_filter_applied = True
@@ -397,11 +402,9 @@ class RetrievalService:
             )
 
         results = _execute_mode(effective_filters)
-        if not results and parsed_filter_applied:
-            # Safe fallback: parsed natural-language constraint matched 0 chunks (e.g. legacy chunks
-            # or out-of-range reference) -> retry with user-supplied filters only.
-            parsed_filter_fallback = True
-            results = _execute_mode(normalized_filters)
+        # Explicit structural constraints are hard constraints: never silently fall back
+        # to unrestricted retrieval when matching chunks do not exist.
+        no_matching_content = bool(not results and (parsed_filter_applied or effective_filters is not None))
         timer = get_current_timer()
 
         duplicates_removed = 0
@@ -445,7 +448,25 @@ class RetrievalService:
                     top_n=None,
                 )
 
-            results = self._filter_relevant_reranked(results)
+            has_structural_constraint = bool(
+                effective_filters
+                and any(
+                    v is not None
+                    for v in (
+                        effective_filters.chapter,
+                        effective_filters.chapter_number,
+                        effective_filters.section,
+                        effective_filters.section_number,
+                        effective_filters.subsection,
+                        effective_filters.subsection_number,
+                        effective_filters.page_number,
+                    )
+                )
+            )
+            results = self._filter_relevant_reranked(
+                results,
+                has_structural_constraint=has_structural_constraint,
+            )
             results = self._blend_rerank_with_prior(results, pre_rerank_ranks)
             if use_metadata_aware and intent is not None and results:
                 results = apply_metadata_reranking(results, cleaned_query, intent)
@@ -460,10 +481,8 @@ class RetrievalService:
                 results = apply_metadata_reranking(results, cleaned_query, intent, max_bonus=0.08)
             results = results[:effective_top_k]
 
-        # Enforce explicit document_id isolation invariant across all retrieval stages.
-        if normalized_filters and normalized_filters.document_id:
-            target_doc_id = normalized_filters.document_id
-            results = [c for c in results if c.document_id == target_doc_id]
+        # Enforce explicit document_id and structural constraints across all retrieval stages.
+        results = self._enforce_structural_constraints(results, effective_filters)
 
         # When preserve_document_order is enabled with context selection, include immediate
         # next-chunk neighbor of the top hit if budget allows (for concepts split across pages).
@@ -539,10 +558,13 @@ class RetrievalService:
                     preserve_document_order=request.preserve_document_order,
                 )
 
+        results = self._enforce_structural_constraints(results, effective_filters)
+
         transparency = intent.to_transparency_dict() if intent is not None else None
         if transparency is not None:
             transparency["parsed_filter_applied"] = parsed_filter_applied
             transparency["parsed_filter_fallback"] = parsed_filter_fallback
+            transparency["no_matching_content"] = bool(not results and (parsed_filter_applied or effective_filters is not None))
 
         return RetrievalSearchResponse(
             query=cleaned_query,
@@ -563,7 +585,47 @@ class RetrievalService:
         )
 
     @staticmethod
-    def _filter_relevant_reranked(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+    def _enforce_structural_constraints(
+        chunks: list[RetrievedChunk],
+        filters: Optional[RetrievalFilters],
+    ) -> list[RetrievedChunk]:
+        """Verify every returned chunk satisfies active hard document and structural filters."""
+        if not chunks or filters is None:
+            return chunks
+        out: list[RetrievedChunk] = []
+        for c in chunks:
+            meta = c.source_metadata or {}
+            if filters.document_id and c.document_id != filters.document_id:
+                continue
+            if filters.chapter and str(meta.get("chapter") or "") != filters.chapter:
+                continue
+            if filters.chapter_number and str(meta.get("chapter_number") or "") != filters.chapter_number:
+                continue
+            if filters.section and str(meta.get("section") or "") != filters.section:
+                continue
+            if filters.section_number and str(meta.get("section_number") or "") != filters.section_number:
+                continue
+            if filters.subsection and str(meta.get("subsection") or "") != filters.subsection:
+                continue
+            if filters.subsection_number and str(meta.get("subsection_number") or "") != filters.subsection_number:
+                continue
+            if filters.page_number is not None:
+                p_num = meta.get("page_number")
+                p_nums = meta.get("page_numbers") or []
+                if p_num != filters.page_number and filters.page_number not in p_nums:
+                    continue
+            if filters.semantic_content_type and meta.get("content_type") != filters.semantic_content_type:
+                continue
+            if filters.structure_type and meta.get("structure_type") != filters.structure_type:
+                continue
+            out.append(c)
+        return out
+
+    @staticmethod
+    def _filter_relevant_reranked(
+        chunks: list[RetrievedChunk],
+        has_structural_constraint: bool = False,
+    ) -> list[RetrievedChunk]:
         """Keep only genuinely relevant reranked candidates without forcing a fixed count."""
         if not chunks:
             return []
@@ -572,8 +634,17 @@ class RetrievalService:
             return chunks
 
         top_r = max(scores)
-        # All candidates strongly rejected by CrossEncoder -> return empty for safe refusal.
+        # All candidates strongly rejected by CrossEncoder -> return empty for safe refusal,
+        # unless an explicit structural constraint matched chunks with positive semantic/lexical signal
+        # (e.g. meta-structural queries like "Summarize Chapter 2 only" or "concepts on page 32").
         if top_r <= -3.5:
+            if has_structural_constraint:
+                return [
+                    c
+                    for c in chunks
+                    if c.similarity_score > 0.0
+                    or (c.keyword_score is not None and c.keyword_score > 0.0)
+                ]
             return []
 
         kept: list[RetrievedChunk] = []
@@ -597,6 +668,14 @@ class RetrievalService:
             else:
                 if r_score > -3.5 and (top_r - r_score) <= 3.0:
                     kept.append(chunk)
+
+        if not kept and has_structural_constraint:
+            return [
+                c
+                for c in chunks
+                if c.similarity_score > 0.0
+                or (c.keyword_score is not None and c.keyword_score > 0.0)
+            ]
         return kept
 
     @staticmethod
