@@ -7,9 +7,15 @@ function pct(val) {
   return `${(val * 100).toFixed(1)}%`;
 }
 
-export function EvaluationView() {
-  const [report, setReport] = useState(null);
+export function EvaluationView({ initialReport = null } = {}) {
+  const [report, setReport] = useState(initialReport);
   const [history, setHistory] = useState([]);
+  const [selectedDataset, setSelectedDataset] = useState('documind-eval-v2');
+  const [useRealRetrieval, setUseRealRetrieval] = useState(false);
+  const [rerank, setRerank] = useState(true);
+  const [deduplicate, setDeduplicate] = useState(true);
+  const [selectContext, setSelectContext] = useState(true);
+  const [metadataAware, setMetadataAware] = useState(true);
   const [loading, setLoading] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState(null);
@@ -42,7 +48,14 @@ export function EvaluationView() {
     setError(null);
     try {
       const result = await evaluationService.runEvaluation({
+        dataset_id: selectedDataset,
         k_values: [3, 5, 10],
+        search_mode: 'hybrid',
+        use_real_retrieval: useRealRetrieval,
+        rerank,
+        deduplicate,
+        select_context: selectContext,
+        metadata_aware: metadataAware,
         use_mock_judge: true,
         include_performance: true,
       });
@@ -79,13 +92,76 @@ export function EvaluationView() {
           </p>
         </div>
         <div className="dashboard-hero__actions">
+          <select
+            aria-label="Evaluation Dataset"
+            className="input-field"
+            value={selectedDataset}
+            onChange={(e) => setSelectedDataset(e.target.value)}
+            disabled={running}
+          >
+            <option value="documind-eval-v2">documind-eval-v2 (Advanced)</option>
+            <option value="documind-eval-v1">documind-eval-v1 (Core)</option>
+          </select>
+          <label className="eval-toggle">
+            <input
+              type="checkbox"
+              checked={useRealRetrieval}
+              onChange={(e) => setUseRealRetrieval(e.target.checked)}
+              disabled={running}
+            />
+            <span>Real Retrieval (Qdrant)</span>
+          </label>
+          {useRealRetrieval && (
+            <div className="eval-options" aria-label="Real Retrieval Options">
+              <label className="eval-toggle">
+                <input
+                  type="checkbox"
+                  checked={rerank}
+                  onChange={(e) => setRerank(e.target.checked)}
+                  disabled={running}
+                />
+                <span>Rerank</span>
+              </label>
+              <label className="eval-toggle">
+                <input
+                  type="checkbox"
+                  checked={deduplicate}
+                  onChange={(e) => setDeduplicate(e.target.checked)}
+                  disabled={running}
+                />
+                <span>Deduplicate</span>
+              </label>
+              <label className="eval-toggle">
+                <input
+                  type="checkbox"
+                  checked={selectContext}
+                  onChange={(e) => setSelectContext(e.target.checked)}
+                  disabled={running}
+                />
+                <span>Select Context</span>
+              </label>
+              <label className="eval-toggle">
+                <input
+                  type="checkbox"
+                  checked={metadataAware}
+                  onChange={(e) => setMetadataAware(e.target.checked)}
+                  disabled={running}
+                />
+                <span>Metadata-Aware</span>
+              </label>
+            </div>
+          )}
           <button
             type="button"
             className="btn btn--primary btn--sm"
             onClick={handleRunMockEvaluation}
             disabled={running}
           >
-            {running ? 'Running Evaluation...' : 'Run Evaluation (Deterministic)'}
+            {running
+              ? 'Running Evaluation...'
+              : useRealRetrieval
+                ? 'Run Evaluation (Real Retrieval)'
+                : 'Run Evaluation (Deterministic)'}
           </button>
           <button
             type="button"
@@ -131,17 +207,56 @@ export function EvaluationView() {
                 {pct(report.aggregate_answer_relevancy)}
               </strong>
             </div>
+            <div className="stat-card">
+              <span className="stat-card__label">Citation Correctness</span>
+              <strong className="stat-card__value stat-card__value--cyan">
+                {pct(report.aggregate_citation_correctness)}
+              </strong>
+            </div>
+            <div className="stat-card">
+              <span className="stat-card__label">Constraint Accuracy</span>
+              <strong className="stat-card__value stat-card__value--violet">
+                {pct(report.retrieval?.constraint_accuracy)}
+              </strong>
+            </div>
+            <div className="stat-card">
+              <span className="stat-card__label">Scope Violations</span>
+              <strong className="stat-card__value">
+                {pct(report.retrieval?.document_scope_violation_rate)}
+              </strong>
+            </div>
+            <div className="stat-card">
+              <span className="stat-card__label">Insufficient-Context Acc</span>
+              <strong className="stat-card__value stat-card__value--success">
+                {pct(report.insufficient_context_accuracy)}
+              </strong>
+            </div>
           </section>
 
           <section className="panel" aria-label="Retrieval Metrics by K">
             <div className="panel__header">
               <h3 className="panel__title">
-                Retrieval Metrics ({report.execution_mode})
+                Retrieval Metrics (
+                {report.configuration?.retrieval_mode === 'real_retrieval_service'
+                  ? 'Real Retrieval (Qdrant)'
+                  : 'Deterministic (In-Memory)'}
+                {' · '}
+                {report.execution_mode})
               </h3>
               <span className="panel__meta">
-                Dataset: {report.dataset_id} · MRR: {report.retrieval?.mean_mrr?.toFixed(3)}
+                Dataset: {report.dataset_id} · MRR:{' '}
+                {report.retrieval?.mean_mrr != null
+                  ? report.retrieval.mean_mrr.toFixed(3)
+                  : 'Unavailable'}
+                {report.judge_failure_count > 0 ? ` · Judge Failures: ${report.judge_failure_count}` : ''}
               </span>
             </div>
+            {report.retrieval?.ground_truth_available === false && (
+              <p className="feedback" role="status">
+                {report.retrieval.unavailable_reason ||
+                  'Chunk-level ground truth is unavailable for live Qdrant UUIDs; Precision@K, Recall@K, Hit Rate@K, MAP@K, and MRR are marked unavailable.'}
+              </p>
+            )}
             <div className="table-wrap">
               <table className="doc-table">
                 <thead>
@@ -149,6 +264,8 @@ export function EvaluationView() {
                     <th>K</th>
                     <th>Chunk Precision@K</th>
                     <th>Chunk Recall@K</th>
+                    <th>Hit Rate@K</th>
+                    <th>MAP@K</th>
                     <th>Doc Precision@K</th>
                     <th>Doc Recall@K</th>
                     <th>NDCG@K</th>
@@ -163,6 +280,8 @@ export function EvaluationView() {
                         <td>{k}</td>
                         <td>{pct(row.chunk_precision)}</td>
                         <td>{pct(row.chunk_recall)}</td>
+                        <td>{pct(row.hit_rate)}</td>
+                        <td>{pct(row.map_score)}</td>
                         <td>{pct(row.document_precision)}</td>
                         <td>{pct(row.document_recall)}</td>
                         <td>{pct(row.ndcg)}</td>
@@ -173,6 +292,49 @@ export function EvaluationView() {
               </table>
             </div>
           </section>
+
+          {report.cases?.length > 0 && (
+            <section className="panel" aria-label="Per-Case Evaluation Breakdown">
+              <div className="panel__header">
+                <h3 className="panel__title">Case Breakdown ({report.cases.length})</h3>
+                <span className="panel__meta">
+                  Failed: {report.failed_cases?.length || 0}
+                </span>
+              </div>
+              <div className="table-wrap">
+                <table className="doc-table">
+                  <thead>
+                    <tr>
+                      <th>Case ID</th>
+                      <th>Category</th>
+                      <th>Faithfulness</th>
+                      <th>Relevancy</th>
+                      <th>Citation</th>
+                      <th>Status</th>
+                      <th>Notes / Failure Reasons</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.cases.map((c) => (
+                      <tr key={c.query_id}>
+                        <td className="mono">{c.query_id}</td>
+                        <td>{c.category || 'general'}</td>
+                        <td>{pct(c.faithfulness?.score)}</td>
+                        <td>{pct(c.answer_relevancy?.score)}</td>
+                        <td>{c.citation ? pct(c.citation.citation_correctness) : '—'}</td>
+                        <td>
+                          <span className={`status-pill ${c.passed === false ? 'status-pill--failed' : 'status-pill--indexed'}`}>
+                            {c.passed === false ? 'Failed' : 'Passed'}
+                          </span>
+                        </td>
+                        <td>{c.failure_reasons?.length ? c.failure_reasons.join(', ') : 'OK'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
 
           {report.performance?.metrics?.length > 0 && (
             <section className="panel" aria-label="Performance Measurements">
@@ -187,10 +349,11 @@ export function EvaluationView() {
                   <thead>
                     <tr>
                       <th>Operation</th>
-                      <th>Count</th>
+                      <th>Count (Warmup)</th>
                       <th>Avg (ms)</th>
                       <th>Median (ms)</th>
                       <th>P95 (ms)</th>
+                      <th>QPS</th>
                       <th>Failures</th>
                     </tr>
                   </thead>
@@ -198,10 +361,11 @@ export function EvaluationView() {
                     {report.performance.metrics.map((m) => (
                       <tr key={m.operation}>
                         <td>{m.operation}</td>
-                        <td>{m.count}</td>
+                        <td>{m.count} ({m.warmup_count || 0})</td>
                         <td>{m.avg_ms.toFixed(2)}</td>
                         <td>{m.median_ms.toFixed(2)}</td>
                         <td>{m.p95_ms.toFixed(2)}</td>
+                        <td>{m.qps != null ? m.qps.toFixed(1) : '—'}</td>
                         <td>{m.failures}</td>
                       </tr>
                     ))}

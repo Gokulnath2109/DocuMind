@@ -1,7 +1,14 @@
 import { apiClient } from './apiClient.js';
 
 export const evaluationService = {
-  getDataset: () => apiClient.get('/evaluation/dataset'),
+  listDatasets: () => apiClient.get('/evaluation/datasets'),
+
+  getDataset: (datasetId) =>
+    apiClient.get(
+      datasetId
+        ? `/evaluation/dataset?dataset_id=${encodeURIComponent(datasetId)}`
+        : '/evaluation/dataset'
+    ),
 
   runEvaluation: (options = {}) =>
     apiClient.post('/evaluation/run', {

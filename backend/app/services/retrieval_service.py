@@ -1,8 +1,10 @@
 """Read-only semantic retrieval service using BGE query embeddings and Qdrant."""
 
 import math
+import threading
 import uuid
-from typing import Optional
+from pathlib import Path
+from typing import Dict, Optional, Set, Tuple
 
 from fastapi import status
 
@@ -43,6 +45,10 @@ from app.services.reranker_service import BaseReranker, CrossEncoderReranker
 
 _ALLOWED_CONTENT_TYPES = {"text", "table", "mixed"}
 _ALLOWED_SEARCH_MODES = {"semantic", "keyword", "hybrid"}
+
+_PAGE_MAP_CACHE: Dict[Tuple[str, str], Tuple[int, Dict[int, str], Set[str]]] = {}
+_PAGE_MAP_CACHE_LOCK = threading.Lock()
+_PAGE_MAP_CACHE_MAX_ENTRIES = 16
 
 
 class RetrievalService:
@@ -333,10 +339,18 @@ class RetrievalService:
                 owned_docs = self._document_repository.list_all()
                 titles: dict[str, str] = {}
                 if self._intelligence_repository is not None:
+                    get_title = getattr(
+                        self._intelligence_repository, "get_title_by_document_id", None
+                    )
                     for d in owned_docs:
-                        sdoc = self._intelligence_repository.get_by_document_id(d.document_id)
-                        if sdoc and sdoc.document_title:
-                            titles[d.document_id] = sdoc.document_title
+                        if callable(get_title):
+                            title = get_title(d.document_id)
+                            if title:
+                                titles[d.document_id] = title
+                        else:
+                            sdoc = self._intelligence_repository.get_by_document_id(d.document_id)
+                            if sdoc and sdoc.document_title:
+                                titles[d.document_id] = sdoc.document_title
                 doc_resolution = resolve_document_reference(
                     cleaned_query,
                     owned_docs,
@@ -576,24 +590,47 @@ class RetrievalService:
                     continue
                 cached_ext = ext_cache.get(ch.document_id)
                 if cached_ext is None:
-                    ext = self._extraction_repository.get_by_document_id(ch.document_id)
-                    pages_map: dict[int, str] = {}
-                    line_pages: dict[str, set[int]] = {}
-                    if ext is not None:
-                        for sec in ext.sections:
-                            pno = sec.source.page_number
-                            if isinstance(pno, int):
-                                pages_map[pno] = (
-                                    f"{pages_map[pno]}\n{sec.content}"
-                                    if pno in pages_map
-                                    else sec.content
-                                )
-                                for raw_ln in sec.content.splitlines():
-                                    norm_ln = " ".join(raw_ln.lower().split())
-                                    if norm_ln:
-                                        line_pages.setdefault(norm_ln, set()).add(pno)
-                    repeated = {ln for ln, pset in line_pages.items() if len(pset) >= 2}
-                    cached_ext = (pages_map, repeated)
+                    file_fn = getattr(self._extraction_repository, "_file_for_document", None) or getattr(
+                        self._extraction_repository, "_file_for", None
+                    )
+                    ext_path = file_fn(ch.document_id) if callable(file_fn) else None
+                    mtime_ns: Optional[int] = None
+                    if isinstance(ext_path, Path):
+                        try:
+                            mtime_ns = ext_path.stat().st_mtime_ns
+                        except OSError:
+                            mtime_ns = None
+                    if mtime_ns is not None:
+                        cache_key = (str(ext_path), ch.document_id)
+                        with _PAGE_MAP_CACHE_LOCK:
+                            hit = _PAGE_MAP_CACHE.get(cache_key)
+                            if hit is not None and hit[0] == mtime_ns:
+                                cached_ext = (hit[1], hit[2])
+                    if cached_ext is None:
+                        ext = self._extraction_repository.get_by_document_id(ch.document_id)
+                        pages_map: dict[int, str] = {}
+                        line_pages: dict[str, set[int]] = {}
+                        if ext is not None:
+                            for sec in ext.sections:
+                                pno = sec.source.page_number
+                                if isinstance(pno, int):
+                                    pages_map[pno] = (
+                                        f"{pages_map[pno]}\n{sec.content}"
+                                        if pno in pages_map
+                                        else sec.content
+                                    )
+                                    for raw_ln in sec.content.splitlines():
+                                        norm_ln = " ".join(raw_ln.lower().split())
+                                        if norm_ln:
+                                            line_pages.setdefault(norm_ln, set()).add(pno)
+                        repeated = {ln for ln, pset in line_pages.items() if len(pset) >= 2}
+                        cached_ext = (pages_map, repeated)
+                        if mtime_ns is not None:
+                            cache_key = (str(ext_path), ch.document_id)
+                            with _PAGE_MAP_CACHE_LOCK:
+                                if len(_PAGE_MAP_CACHE) >= _PAGE_MAP_CACHE_MAX_ENTRIES:
+                                    _PAGE_MAP_CACHE.pop(next(iter(_PAGE_MAP_CACHE)))
+                                _PAGE_MAP_CACHE[cache_key] = (mtime_ns, pages_map, repeated)
                     ext_cache[ch.document_id] = cached_ext
                 pages_map, repeated = cached_ext
                 page_txt = pages_map.get(target_page, "")
@@ -697,24 +734,47 @@ class RetrievalService:
                     continue
                 cached_ext = ext_cache.get(ch.document_id)
                 if cached_ext is None:
-                    ext = self._extraction_repository.get_by_document_id(ch.document_id)
-                    pages_map: dict[int, str] = {}
-                    line_pages: dict[str, set[int]] = {}
-                    if ext is not None:
-                        for sec in ext.sections:
-                            pno = sec.source.page_number
-                            if isinstance(pno, int):
-                                pages_map[pno] = (
-                                    f"{pages_map[pno]}\n{sec.content}"
-                                    if pno in pages_map
-                                    else sec.content
-                                )
-                                for raw_ln in sec.content.splitlines():
-                                    norm_ln = " ".join(raw_ln.lower().split())
-                                    if norm_ln:
-                                        line_pages.setdefault(norm_ln, set()).add(pno)
-                    repeated = {ln for ln, pset in line_pages.items() if len(pset) >= 2}
-                    cached_ext = (pages_map, repeated)
+                    file_fn = getattr(self._extraction_repository, "_file_for_document", None) or getattr(
+                        self._extraction_repository, "_file_for", None
+                    )
+                    ext_path = file_fn(ch.document_id) if callable(file_fn) else None
+                    mtime_ns: Optional[int] = None
+                    if isinstance(ext_path, Path):
+                        try:
+                            mtime_ns = ext_path.stat().st_mtime_ns
+                        except OSError:
+                            mtime_ns = None
+                    if mtime_ns is not None:
+                        cache_key = (str(ext_path), ch.document_id)
+                        with _PAGE_MAP_CACHE_LOCK:
+                            hit = _PAGE_MAP_CACHE.get(cache_key)
+                            if hit is not None and hit[0] == mtime_ns:
+                                cached_ext = (hit[1], hit[2])
+                    if cached_ext is None:
+                        ext = self._extraction_repository.get_by_document_id(ch.document_id)
+                        pages_map: dict[int, str] = {}
+                        line_pages: dict[str, set[int]] = {}
+                        if ext is not None:
+                            for sec in ext.sections:
+                                pno = sec.source.page_number
+                                if isinstance(pno, int):
+                                    pages_map[pno] = (
+                                        f"{pages_map[pno]}\n{sec.content}"
+                                        if pno in pages_map
+                                        else sec.content
+                                    )
+                                    for raw_ln in sec.content.splitlines():
+                                        norm_ln = " ".join(raw_ln.lower().split())
+                                        if norm_ln:
+                                            line_pages.setdefault(norm_ln, set()).add(pno)
+                        repeated = {ln for ln, pset in line_pages.items() if len(pset) >= 2}
+                        cached_ext = (pages_map, repeated)
+                        if mtime_ns is not None:
+                            cache_key = (str(ext_path), ch.document_id)
+                            with _PAGE_MAP_CACHE_LOCK:
+                                if len(_PAGE_MAP_CACHE) >= _PAGE_MAP_CACHE_MAX_ENTRIES:
+                                    _PAGE_MAP_CACHE.pop(next(iter(_PAGE_MAP_CACHE)))
+                                _PAGE_MAP_CACHE[cache_key] = (mtime_ns, pages_map, repeated)
                     ext_cache[ch.document_id] = cached_ext
                 pages_map, repeated = cached_ext
                 page_txt = pages_map.get(target_page, "")

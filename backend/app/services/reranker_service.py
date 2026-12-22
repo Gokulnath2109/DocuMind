@@ -82,7 +82,10 @@ class CrossEncoderReranker:
         pairs = [(query, chunk.content) for chunk in to_score]
 
         try:
-            raw_scores = model.predict(pairs)
+            try:
+                raw_scores = model.predict(pairs, show_progress_bar=False)
+            except TypeError:
+                raw_scores = model.predict(pairs)
         except AppError:
             raise
         except Exception as exc:

@@ -1,14 +1,15 @@
 """Authenticated API routes for Module 14 RAG evaluation & history."""
 
-from typing import List
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import get_current_user
+from app.api.routes.retrieval import get_retrieval_service
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
 from app.db.models import UserModel
-from app.evaluation.datasets import DEFAULT_RAG_EVAL_DATASET
+from app.evaluation.datasets import EVAL_DATASETS_BY_ID, get_eval_dataset
 from app.evaluation.runner import JsonEvaluationRepository, RAGEvaluationRunner
 from app.evaluation.schemas import (
     EvalDataset,
@@ -17,6 +18,7 @@ from app.evaluation.schemas import (
     EvaluationRunRequest,
 )
 from app.llm.factory import create_llm_provider
+from app.services.retrieval_service import RetrievalService
 
 router = APIRouter(prefix="/evaluation", tags=["Evaluation"])
 
@@ -29,15 +31,35 @@ def get_evaluation_repository(
 
 
 @router.get(
+    "/datasets",
+    summary="List Available Evaluation Datasets",
+)
+async def list_eval_datasets(
+    current_user: UserModel = Depends(get_current_user),
+) -> List[dict]:
+    """List built-in versioned evaluation datasets."""
+    return [
+        {
+            "dataset_id": ds.dataset_id,
+            "version": ds.version,
+            "name": ds.name,
+            "total_queries": len(ds.queries),
+        }
+        for ds in EVAL_DATASETS_BY_ID.values()
+    ]
+
+
+@router.get(
     "/dataset",
     response_model=EvalDataset,
     summary="Get Reproducible RAG Evaluation Dataset",
 )
-async def get_eval_dataset(
+async def get_eval_dataset_route(
+    dataset_id: Optional[str] = Query(default=None),
     current_user: UserModel = Depends(get_current_user),
 ) -> EvalDataset:
-    """Return the built-in reproducible RAG evaluation dataset."""
-    return DEFAULT_RAG_EVAL_DATASET
+    """Return a built-in reproducible RAG evaluation dataset."""
+    return get_eval_dataset(dataset_id)
 
 
 @router.post(
@@ -51,14 +73,25 @@ async def run_evaluation(
     settings: Settings = Depends(get_settings),
     current_user: UserModel = Depends(get_current_user),
     repository: JsonEvaluationRepository = Depends(get_evaluation_repository),
+    retrieval_service: RetrievalService = Depends(get_retrieval_service),
 ) -> EvaluationReport:
     """Execute retrieval, faithfulness, answer relevancy, and performance evaluation."""
+    active_retrieval = retrieval_service if payload.use_real_retrieval else None
     if payload.use_mock_judge:
-        runner = RAGEvaluationRunner(repository=repository)
+        runner = RAGEvaluationRunner(
+            repository=repository,
+            retrieval_service=active_retrieval,
+            owner_id=current_user.id,
+        )
         return await runner.run(payload, execution_mode="mocked")
 
     provider = create_llm_provider(settings, payload.provider)
-    runner = RAGEvaluationRunner(judge_provider=provider, repository=repository)
+    runner = RAGEvaluationRunner(
+        judge_provider=provider,
+        repository=repository,
+        retrieval_service=active_retrieval,
+        owner_id=current_user.id,
+    )
     return await runner.run(payload, execution_mode="live_llm")
 
 
