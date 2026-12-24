@@ -14,7 +14,7 @@ from app.repositories.extraction_repository import JsonExtractionRepository
 from app.repositories.intelligence_repository import JsonDocumentIntelligenceRepository
 from app.repositories.qdrant_repository import (
     QdrantVectorRepository,
-    get_cached_qdrant_client,
+    get_qdrant_client_for_settings,
 )
 from app.schemas.evaluation import EvaluationRequest, EvaluationResponse
 from app.schemas.retrieval import RetrievalSearchRequest, RetrievalSearchResponse
@@ -39,7 +39,7 @@ def get_retrieval_service(
         embedding_repository=JsonEmbeddingRepository(settings.embeddings_dir),
     )
     qdrant_repository = QdrantVectorRepository(
-        client=get_cached_qdrant_client(settings.resolved_qdrant_path),
+        client=get_qdrant_client_for_settings(settings),
         collection_name=settings.qdrant_collection_name,
         vector_size=settings.qdrant_vector_size,
         upsert_batch_size=settings.qdrant_upsert_batch_size,

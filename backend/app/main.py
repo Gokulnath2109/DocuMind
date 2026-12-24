@@ -25,23 +25,35 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application instance."""
     settings = get_settings()
+    is_prod = settings.is_production
 
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        debug=settings.debug,
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
-        openapi_url="/api/openapi.json",
+        debug=False if is_prod else settings.debug,
+        docs_url=None if is_prod else "/api/docs",
+        redoc_url=None if is_prod else "/api/redoc",
+        openapi_url=None if is_prod else "/api/openapi.json",
         lifespan=lifespan,
+    )
+
+    cors_methods = (
+        ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        if is_prod
+        else ["*"]
+    )
+    cors_headers = (
+        ["Authorization", "Content-Type", "X-CSRF-Token", "Accept"]
+        if is_prod
+        else ["*"]
     )
 
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=cors_methods,
+        allow_headers=cors_headers,
     )
 
     register_exception_handlers(application)

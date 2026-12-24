@@ -78,8 +78,20 @@ async def logout(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     """Clear authentication and CSRF cookies."""
-    response.delete_cookie(key=settings.auth_cookie_name, path="/")
-    response.delete_cookie(key=settings.auth_csrf_cookie_name, path="/")
+    response.delete_cookie(
+        key=settings.auth_cookie_name,
+        path="/",
+        httponly=True,
+        secure=settings.auth_cookie_secure,
+        samesite=settings.auth_cookie_samesite,
+    )
+    response.delete_cookie(
+        key=settings.auth_csrf_cookie_name,
+        path="/",
+        httponly=False,
+        secure=settings.auth_cookie_secure,
+        samesite=settings.auth_cookie_samesite,
+    )
     return {"message": "Logged out successfully."}
 
 

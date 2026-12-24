@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, List, Optional
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -48,6 +48,8 @@ class Settings(BaseSettings):
         "Represent this sentence for searching relevant passages: "
     )
     qdrant_path: Path = Path("qdrant")
+    qdrant_url: Optional[str] = None
+    qdrant_api_key: Optional[str] = None
     qdrant_collection_name: str = "documind_chunks"
     qdrant_vector_size: int = 384
     qdrant_upsert_batch_size: int = 64
@@ -153,6 +155,78 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def is_production(self) -> bool:
+        """Return True when running in production environment."""
+        return (self.environment or "").strip().lower() == "production"
+
+    @field_validator("environment", mode="before")
+    @classmethod
+    def validate_environment(cls, value: str) -> str:
+        """Normalize and validate ENVIRONMENT."""
+        normalized = str(value).strip().lower()
+        if normalized not in {"development", "test", "staging", "production"}:
+            raise ValueError("environment must be 'development', 'test', 'staging', or 'production'.")
+        return normalized
+
+    @field_validator("auth_cookie_samesite", mode="before")
+    @classmethod
+    def validate_auth_cookie_samesite(cls, value: str) -> str:
+        """Normalize SameSite cookie attribute."""
+        normalized = str(value).strip().lower()
+        if normalized not in {"lax", "strict", "none"}:
+            raise ValueError("auth_cookie_samesite must be 'lax', 'strict', or 'none'.")
+        return normalized
+
+    @field_validator("qdrant_url", mode="before")
+    @classmethod
+    def validate_qdrant_url(cls, value: Optional[str]) -> Optional[str]:
+        """Normalize and validate optional QDRANT_URL."""
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        lowered = cleaned.lower()
+        if not (lowered.startswith("http://") or lowered.startswith("https://")):
+            raise ValueError("qdrant_url must start with 'http://' or 'https://'.")
+        return cleaned.rstrip("/")
+
+    @field_validator("qdrant_api_key", mode="before")
+    @classmethod
+    def normalize_qdrant_api_key(cls, value: Optional[str]) -> Optional[str]:
+        """Normalize optional QDRANT_API_KEY without exposing its value."""
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        """Enforce strict security invariants when ENVIRONMENT=production."""
+        if self.qdrant_api_key and not self.qdrant_url:
+            raise ValueError("QDRANT_API_KEY cannot be configured without QDRANT_URL.")
+
+        if self.auth_cookie_samesite == "none" and not self.auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SECURE must be true when AUTH_COOKIE_SAMESITE='none'.")
+
+        if not self.is_production:
+            return self
+
+        if self.debug:
+            raise ValueError("DEBUG must be false when ENVIRONMENT=production.")
+        if not self.auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SECURE must be true when ENVIRONMENT=production.")
+        if len((self.jwt_secret_key or "").strip()) < 32:
+            raise ValueError("JWT_SECRET_KEY must be at least 32 characters when ENVIRONMENT=production.")
+        if not self.cors_origins or any("*" in origin for origin in self.cors_origins):
+            raise ValueError(
+                "CORS_ORIGINS must explicitly list allowed origins without wildcards when ENVIRONMENT=production."
+            )
+        if not self.qdrant_url:
+            raise ValueError("QDRANT_URL must be configured when ENVIRONMENT=production.")
+        return self
 
     @field_validator("allowed_extensions", mode="before")
     @classmethod

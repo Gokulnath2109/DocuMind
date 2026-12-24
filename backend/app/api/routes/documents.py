@@ -19,7 +19,7 @@ from app.repositories.extraction_repository import JsonExtractionRepository
 from app.repositories.intelligence_repository import JsonDocumentIntelligenceRepository
 from app.repositories.qdrant_repository import (
     QdrantVectorRepository,
-    get_cached_qdrant_client,
+    get_qdrant_client_for_settings,
 )
 from app.schemas.chunk import ChunkConfigRequest, ChunkingResult, ChunkRecord
 from app.schemas.document import (
@@ -85,7 +85,7 @@ def get_document_service(
     chunk_repository = JsonChunkRepository(settings.chunks_dir)
     embedding_repository = JsonEmbeddingRepository(settings.embeddings_dir)
     qdrant_repository = QdrantVectorRepository(
-        client=get_cached_qdrant_client(settings.resolved_qdrant_path),
+        client=get_qdrant_client_for_settings(settings),
         collection_name=settings.qdrant_collection_name,
         vector_size=settings.qdrant_vector_size,
         upsert_batch_size=settings.qdrant_upsert_batch_size,
@@ -169,7 +169,7 @@ def get_vector_index_service(
 ) -> VectorIndexService:
     """Dependency provider for VectorIndexService."""
     qdrant_repo = QdrantVectorRepository(
-        client=get_cached_qdrant_client(settings.resolved_qdrant_path),
+        client=get_qdrant_client_for_settings(settings),
         collection_name=settings.qdrant_collection_name,
         vector_size=settings.qdrant_vector_size,
         upsert_batch_size=settings.qdrant_upsert_batch_size,

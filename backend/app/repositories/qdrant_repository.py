@@ -1,11 +1,15 @@
 """Qdrant vector database repository for collection, point, and filter operations."""
 
+import hashlib
 import os
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 from weakref import WeakKeyDictionary
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
 
 from fastapi import status
 from qdrant_client import QdrantClient
@@ -27,7 +31,7 @@ from app.core.exceptions import AppError
 from app.schemas.retrieval import RetrievalFilters, RetrievedChunk
 from app.schemas.vector_index import IndexedPointSummary
 
-_QDRANT_CLIENT_CACHE: Dict[Path, QdrantClient] = {}
+_QDRANT_CLIENT_CACHE: Dict[Tuple[str, ...], QdrantClient] = {}
 _QDRANT_CLIENT_LOCK = threading.Lock()
 # Per-client re-entrant lock serializing local SQLite-backed QdrantClient calls within one process.
 _QDRANT_OP_LOCKS: WeakKeyDictionary[QdrantClient, threading.RLock] = WeakKeyDictionary()
@@ -50,11 +54,60 @@ def _normalize_qdrant_path(qdrant_path: Path) -> Path:
     return Path(os.path.normcase(str(qdrant_path.resolve())))
 
 
-def get_cached_qdrant_client(qdrant_path: Path) -> QdrantClient:
-    """Thread-safe lazy initializer for local persistent QdrantClient."""
+def _remote_cache_key(url: str, api_key: Optional[str]) -> Tuple[str, ...]:
+    normalized_url = url.strip().rstrip("/")
+    key_hash = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest() if api_key else ""
+    return ("remote", normalized_url, key_hash)
+
+
+def get_cached_qdrant_client(
+    qdrant_path: Optional[Path] = None,
+    *,
+    url: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> QdrantClient:
+    """Thread-safe lazy initializer for local persistent or remote QdrantClient."""
+    clean_url = url.strip().rstrip("/") if url and url.strip() else None
+    clean_key = api_key.strip() if api_key and api_key.strip() else None
+
+    if clean_url is not None:
+        lowered = clean_url.lower()
+        if not (lowered.startswith("http://") or lowered.startswith("https://")):
+            raise AppError(
+                code="QDRANT_CONFIG_ERROR",
+                message="QDRANT_URL must start with 'http://' or 'https://'.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        cache_key = _remote_cache_key(clean_url, clean_key)
+        with _QDRANT_CLIENT_LOCK:
+            client = _QDRANT_CLIENT_CACHE.get(cache_key)
+            if client is not None:
+                return client
+            try:
+                kwargs: Dict[str, Any] = {"url": clean_url}
+                if clean_key:
+                    kwargs["api_key"] = clean_key
+                client = QdrantClient(**kwargs)
+            except Exception as exc:
+                raise AppError(
+                    code="QDRANT_CONNECTION_ERROR",
+                    message="Unable to connect to remote Qdrant server.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
+            _QDRANT_CLIENT_CACHE[cache_key] = client
+            return client
+
+    if qdrant_path is None:
+        raise AppError(
+            code="QDRANT_CONFIG_ERROR",
+            message="Either QDRANT_URL or QDRANT_PATH must be configured.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
     with _QDRANT_CLIENT_LOCK:
         resolved = _normalize_qdrant_path(qdrant_path)
-        client = _QDRANT_CLIENT_CACHE.get(resolved)
+        cache_key = ("local", str(resolved))
+        client = _QDRANT_CLIENT_CACHE.get(cache_key)
         if client is not None:
             return client
         try:
@@ -65,16 +118,42 @@ def get_cached_qdrant_client(qdrant_path: Path) -> QdrantClient:
                 message="Unable to initialize local Qdrant storage.",
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             ) from exc
-        _QDRANT_CLIENT_CACHE[resolved] = client
+        _QDRANT_CLIENT_CACHE[cache_key] = client
         return client
 
 
-def close_cached_qdrant_clients(qdrant_path: Optional[Path] = None) -> None:
-    """Close and evict cached QdrantClient(s) to release local file locks."""
+def get_qdrant_client_for_settings(settings: "Settings") -> QdrantClient:
+    """Return the cached QdrantClient configured by Settings (remote URL or local path)."""
+    if settings.qdrant_url:
+        return get_cached_qdrant_client(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
+    return get_cached_qdrant_client(settings.resolved_qdrant_path)
+
+
+def close_cached_qdrant_clients(
+    qdrant_path: Optional[Path] = None,
+    *,
+    url: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> None:
+    """Close and evict cached QdrantClient(s) to release local file locks or network pools."""
     with _QDRANT_CLIENT_LOCK:
+        if url is not None:
+            cache_key = _remote_cache_key(url, api_key)
+            client = _QDRANT_CLIENT_CACHE.pop(cache_key, None)
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            return
+
         if qdrant_path is not None:
-            resolved = _normalize_qdrant_path(qdrant_path) if qdrant_path.exists() else Path(os.path.normcase(str(qdrant_path.resolve())))
-            client = _QDRANT_CLIENT_CACHE.pop(resolved, None)
+            resolved = (
+                _normalize_qdrant_path(qdrant_path)
+                if qdrant_path.exists()
+                else Path(os.path.normcase(str(qdrant_path.resolve())))
+            )
+            client = _QDRANT_CLIENT_CACHE.pop(("local", str(resolved)), None)
             if client is not None:
                 try:
                     client.close()
