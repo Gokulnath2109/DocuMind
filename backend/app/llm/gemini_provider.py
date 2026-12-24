@@ -1,5 +1,6 @@
 """Google Gemini Flash API provider implementation using async HTTP."""
 
+import asyncio
 import json
 from typing import Any, AsyncIterator, Dict, Optional
 
@@ -237,28 +238,41 @@ class GeminiLLMProvider(BaseLLMProvider):
         payload: Dict[str, Any],
         timeout_seconds: float,
     ) -> httpx.Response:
-        try:
-            if self._http_client is not None:
-                return await self._http_client.post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout_seconds,
-                )
-            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                return await client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise AppError(
-                code="LLM_TIMEOUT",
-                message="Gemini API request timed out.",
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise AppError(
-                code="LLM_CONNECTION_ERROR",
-                message="Failed to connect to the Gemini API.",
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            ) from exc
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            try:
+                if self._http_client is not None:
+                    response = await self._http_client.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=timeout_seconds,
+                    )
+                else:
+                    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                        response = await client.post(url, headers=headers, json=payload)
+                if response.status_code in {429, 503} and attempt < max_attempts - 1:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                return response
+            except httpx.TimeoutException as exc:
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                raise AppError(
+                    code="LLM_TIMEOUT",
+                    message="Gemini API request timed out.",
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                ) from exc
+            except httpx.HTTPError as exc:
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                raise AppError(
+                    code="LLM_CONNECTION_ERROR",
+                    message="Failed to connect to the Gemini API.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
 
     def _parse_response(self, response: httpx.Response) -> LLMGenerationResponse:
         if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:

@@ -118,11 +118,13 @@ test('EvaluationView renders unavailable ground-truth state for real retrieval',
         5: { k: 5, chunk_precision: null, chunk_recall: null, hit_rate: null, map_score: null, document_precision: null, document_recall: null, ndcg: null },
       },
     },
+    limitations: ['Static dataset chunk IDs do not match live Qdrant UUIDs.'],
     cases: [],
   };
   const html = renderToStaticMarkup(React.createElement(EvaluationView, { initialReport: realReport }));
   assert.equal(html.includes('Real Retrieval (Qdrant)'), true);
   assert.equal(html.includes('MRR: Unavailable'), true);
+  assert.equal(html.includes('Evaluation Notes &amp; Limitations'), true);
   assert.equal(html.includes('Static dataset chunk IDs do not match live Qdrant UUIDs.'), true);
 });
 

@@ -2,30 +2,21 @@
 
 A production-oriented Retrieval-Augmented Generation (RAG) Document Intelligence System where users can upload documents, extract structured text with source attribution, and (in future modules) ask questions grounded in retrieved evidence.
 
-> **Current Status:** Modules 1–11 (Setup, Upload, Parsing, Chunking, Embeddings, Qdrant, Semantic Retrieval, Retrieval Optimization, LLM Integration, Conversational RAG, and PostgreSQL & Authentication) are complete.
+> **Current Status:** Modules 1–14 and Module 4 (Document Intelligence, Structure-Aware Chunking, Metadata-Aware & Cross-Document Retrieval, Advanced RAG Evaluation & Optimization, PostgreSQL & Authentication, and React Workspace UI) are implemented.
 
 ---
 
 ## Technology Stack
 
-### Current (Modules 1–3)
+### Current Architecture
 - **Frontend:** React 19, Vite, JavaScript
-- **Backend:** Python 3.11+, FastAPI, Uvicorn, Pydantic Settings
-- **Document Parsing:**
-  - PDF: PyMuPDF (`fitz`)
-  - DOCX: `python-docx`
-  - PPTX: `python-pptx`
-  - CSV: Python built-in `csv`
-  - Excel: `openpyxl` (`.xlsx`), `xlrd` (`.xls`)
-  - TXT: UTF-8 / UTF-16 / CP1252 decoding with line-range tracking
-- **Storage & Metadata:** Local filesystem (`storage/documents/`), document metadata (`storage/documents_metadata.json`), extraction results (`storage/extractions/<document_id>.json`)
-- **Testing:** Pytest, HTTPX
-
-### Planned (Future Modules)
-- **Relational Database:** PostgreSQL
-- **Vector Store:** Qdrant
-- **Embeddings:** BGE-small-en-v1.5
-- **LLMs:** Gemini Flash API, Ollama + Qwen 2.5
+- **Backend:** Python 3.11+, FastAPI, Uvicorn, SQLAlchemy, Alembic, Pydantic Settings
+- **Relational Database:** PostgreSQL (user accounts, document ownership, conversations, messages)
+- **Vector Store:** Qdrant Local (`documind_chunks`, 384-D cosine vectors)
+- **Embeddings & Reranking:** `BAAI/bge-small-en-v1.5` (384-D) and `cross-encoder/ms-marco-MiniLM-L-6-v2`
+- **LLMs:** Google Gemini (`gemini-3.5-flash-lite` primary) and Ollama (`qwen2.5:3b` retained)
+- **Document Parsing:** PyMuPDF (`fitz`), `python-docx`, `python-pptx`, `csv`, `openpyxl`, `xlrd`, UTF-8/UTF-16/CP1252 TXT
+- **Testing:** Pytest (backend), Node `--test` + Vite build (frontend)
 
 ---
 
@@ -91,6 +82,11 @@ npm run dev
 | `DELETE` | `/api/documents/{document_id}/index` | Delete all Qdrant points for a document |
 | `POST` | `/api/retrieval/search` | Retrieval (`semantic`, `keyword`, or `hybrid`) with optional dedup, reranking & context selection |
 | `POST` | `/api/retrieval/evaluate` | Evaluate retrieval quality (Precision@K, Recall@K, MRR, NDCG@K) |
+| `GET` | `/api/evaluation/datasets` | List built-in versioned evaluation datasets (`documind-eval-v1`, `documind-eval-v2`) |
+| `GET` | `/api/evaluation/dataset` | Retrieve a reproducible evaluation dataset |
+| `POST` | `/api/evaluation/run` | Run deterministic or real-retrieval RAG evaluation (owner-scoped) |
+| `GET` | `/api/evaluation/history` | List authenticated user's persisted evaluation runs |
+| `GET` | `/api/evaluation/reports/{evaluation_id}` | Retrieve an owner-scoped evaluation report |
 | `GET` | `/api/docs` | Interactive Swagger UI documentation |
 | `GET` | `/api/redoc` | ReDoc API documentation |
 

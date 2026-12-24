@@ -212,6 +212,7 @@ class EvaluationReport(BaseModel):
     """Complete persisted Module 14/4 RAG evaluation report."""
 
     evaluation_id: str
+    owner_id: Optional[str] = None
     dataset_id: str
     timestamp: datetime
     execution_mode: Literal["mocked", "live_llm"]

@@ -21,9 +21,14 @@ class StageTimer:
 
     def record(self, stage: str, duration_ms: Optional[float]) -> None:
         if duration_ms is None:
-            self._stages[stage] = None
+            if stage not in self._stages:
+                self._stages[stage] = None
             return
-        self._stages[stage] = round(float(duration_ms), 3)
+        prev = self._stages.get(stage)
+        if isinstance(prev, (int, float)):
+            self._stages[stage] = round(float(prev) + float(duration_ms), 3)
+        else:
+            self._stages[stage] = round(float(duration_ms), 3)
 
     def add(self, stage: str, duration_ms: float) -> None:
         prev = self._stages.get(stage) or 0.0

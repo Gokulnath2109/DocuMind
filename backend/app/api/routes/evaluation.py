@@ -105,7 +105,7 @@ async def list_evaluation_history(
     repository: JsonEvaluationRepository = Depends(get_evaluation_repository),
 ) -> List[EvaluationHistoryItem]:
     """Return persisted evaluation run summaries ordered newest first."""
-    return repository.list_history()
+    return repository.list_history(owner_id=current_user.id)
 
 
 @router.get(
@@ -119,7 +119,7 @@ async def get_evaluation_report(
     repository: JsonEvaluationRepository = Depends(get_evaluation_repository),
 ) -> EvaluationReport:
     """Retrieve a specific persisted evaluation report."""
-    report = repository.get(evaluation_id)
+    report = repository.get(evaluation_id, owner_id=current_user.id)
     if report is None:
         raise AppError(
             code="EVALUATION_NOT_FOUND",

@@ -336,6 +336,19 @@ export function EvaluationView({ initialReport = null } = {}) {
             </section>
           )}
 
+          {report.limitations?.length > 0 && (
+            <section className="panel" aria-label="Evaluation Limitations">
+              <div className="panel__header">
+                <h3 className="panel__title">Evaluation Notes & Limitations</h3>
+              </div>
+              <ul className="eval-limitations">
+                {report.limitations.map((note, idx) => (
+                  <li key={idx}>{note}</li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           {report.performance?.metrics?.length > 0 && (
             <section className="panel" aria-label="Performance Measurements">
               <div className="panel__header">

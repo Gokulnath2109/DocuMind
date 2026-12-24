@@ -26,6 +26,7 @@ from app.core.metadata_retrieval import (
 from app.core.query_understanding import (
     DocumentResolutionResult,
     QueryMetadataIntent,
+    extract_compound_subqueries,
     parse_query_intent,
     resolve_document_reference,
 )
@@ -412,12 +413,18 @@ class RetrievalService:
             else effective_top_k
         )
 
-        def _execute_mode(active_filters: Optional[RetrievalFilters]) -> list[RetrievedChunk]:
+        def _execute_mode(
+            active_filters: Optional[RetrievalFilters],
+            query_override: Optional[str] = None,
+            limit_override: Optional[int] = None,
+        ) -> list[RetrievedChunk]:
+            q_text = query_override or cleaned_query
+            lim = limit_override or fetch_k
             timer = get_current_timer()
             if effective_mode == "semantic":
                 return self._run_semantic_search(
-                    query=cleaned_query,
-                    limit=fetch_k,
+                    query=q_text,
+                    limit=lim,
                     min_score=effective_min_score,
                     filters=active_filters,
                     owner_id=owner_id,
@@ -426,24 +433,24 @@ class RetrievalService:
                 if timer is not None:
                     with timer.measure("keyword_retrieval_ms"):
                         return self._run_keyword_search(
-                            query=cleaned_query,
-                            top_k=fetch_k,
+                            query=q_text,
+                            top_k=lim,
                             filters=active_filters,
                             owner_id=owner_id,
                         )
                 return self._run_keyword_search(
-                    query=cleaned_query,
-                    top_k=fetch_k,
+                    query=q_text,
+                    top_k=lim,
                     filters=active_filters,
                     owner_id=owner_id,
                 )
 
             candidate_k = min(
                 self._settings.max_top_k,
-                fetch_k * self._settings.hybrid_candidate_multiplier,
+                lim * self._settings.hybrid_candidate_multiplier,
             )
             semantic_results = self._run_semantic_search(
-                query=cleaned_query,
+                query=q_text,
                 limit=candidate_k,
                 min_score=effective_min_score,
                 filters=active_filters,
@@ -452,7 +459,7 @@ class RetrievalService:
             if timer is not None:
                 with timer.measure("keyword_retrieval_ms"):
                     keyword_results = self._run_keyword_search(
-                        query=cleaned_query,
+                        query=q_text,
                         top_k=candidate_k,
                         filters=active_filters,
                         owner_id=owner_id,
@@ -461,13 +468,13 @@ class RetrievalService:
                     return reciprocal_rank_fusion(
                         semantic_results=semantic_results,
                         keyword_results=keyword_results,
-                        top_k=fetch_k,
+                        top_k=lim,
                         rrf_k=self._settings.rrf_k,
                         semantic_weight=self._settings.hybrid_semantic_weight,
                         keyword_weight=self._settings.hybrid_keyword_weight,
                     )
             keyword_results = self._run_keyword_search(
-                query=cleaned_query,
+                query=q_text,
                 top_k=candidate_k,
                 filters=active_filters,
                 owner_id=owner_id,
@@ -475,13 +482,58 @@ class RetrievalService:
             return reciprocal_rank_fusion(
                 semantic_results=semantic_results,
                 keyword_results=keyword_results,
-                top_k=fetch_k,
+                top_k=lim,
                 rrf_k=self._settings.rrf_k,
                 semantic_weight=self._settings.hybrid_semantic_weight,
                 keyword_weight=self._settings.hybrid_keyword_weight,
             )
 
-        results = _execute_mode(effective_filters)
+        has_doc_or_structural_scope = bool(
+            effective_filters
+            and any(
+                v is not None
+                for v in (
+                    effective_filters.document_id,
+                    effective_filters.chapter,
+                    effective_filters.chapter_number,
+                    effective_filters.section,
+                    effective_filters.section_number,
+                    effective_filters.subsection,
+                    effective_filters.subsection_number,
+                    effective_filters.page_number,
+                )
+            )
+        )
+        sub_queries = (
+            extract_compound_subqueries(cleaned_query)
+            if (use_metadata_aware and not has_doc_or_structural_scope)
+            else []
+        )
+        chunk_subquery_map: dict[str, str] = {}
+        if len(sub_queries) >= 2:
+            per_sub_lim = max(effective_top_k * 2, (fetch_k + len(sub_queries) - 1) // len(sub_queries))
+            sub_lists = [
+                _execute_mode(effective_filters, query_override=sq, limit_override=per_sub_lim)
+                for sq in sub_queries
+            ]
+            merged: list[RetrievedChunk] = []
+            seen_ids: set[str] = set()
+            max_len = max((len(lst) for lst in sub_lists), default=0)
+            for idx in range(max_len):
+                for sq, lst in zip(sub_queries, sub_lists):
+                    if idx < len(lst):
+                        ch = lst[idx]
+                        if ch.chunk_id not in seen_ids:
+                            seen_ids.add(ch.chunk_id)
+                            chunk_subquery_map[ch.chunk_id] = sq
+                            merged.append(ch)
+                        if len(merged) >= fetch_k:
+                            break
+                if len(merged) >= fetch_k:
+                    break
+            results = merged
+        else:
+            results = _execute_mode(effective_filters)
         # Explicit structural constraints are hard constraints: never silently fall back
         # to unrestricted retrieval when matching chunks do not exist.
         no_matching_content = bool(not results and (parsed_filter_applied or effective_filters is not None))
@@ -514,19 +566,30 @@ class RetrievalService:
         # Step 3: Rerank remaining non-boilerplate candidates and apply adaptive relevance filtering.
         if use_rerank and results:
             pre_rerank_ranks = {c.chunk_id: idx for idx, c in enumerate(results, start=1)}
-            if timer is not None:
-                with timer.measure("reranking_ms"):
-                    results = self._reranker.rerank(
-                        query=cleaned_query,
-                        chunks=results,
-                        top_n=None,
-                    )
-            else:
-                results = self._reranker.rerank(
+            rerank_with_queries = (
+                getattr(self._reranker, "rerank_with_queries", None)
+                if len(sub_queries) >= 2
+                else None
+            )
+
+            def _do_rerank() -> list[RetrievedChunk]:
+                if callable(rerank_with_queries):
+                    pairs = [
+                        (chunk_subquery_map.get(c.chunk_id, cleaned_query), c)
+                        for c in results
+                    ]
+                    return rerank_with_queries(pairs, top_n=None)
+                return self._reranker.rerank(
                     query=cleaned_query,
                     chunks=results,
                     top_n=None,
                 )
+
+            if timer is not None:
+                with timer.measure("reranking_ms"):
+                    results = _do_rerank()
+            else:
+                results = _do_rerank()
 
             has_structural_constraint = bool(
                 effective_filters
@@ -557,7 +620,12 @@ class RetrievalService:
                 and len(results) > 1
             ):
                 results = self._diversify_sections(results)
-            results = results[:effective_top_k]
+            if len(sub_queries) >= 2 and len(results) > 1:
+                results = self._balance_subquery_results(
+                    results, chunk_subquery_map, sub_queries, effective_top_k
+                )
+            else:
+                results = results[:effective_top_k]
         else:
             results = self._filter_relevant_unreranked(
                 results,
@@ -566,7 +634,12 @@ class RetrievalService:
             )
             if use_metadata_aware and intent is not None and results:
                 results = apply_metadata_reranking(results, cleaned_query, intent, max_bonus=0.08)
-            results = results[:effective_top_k]
+            if len(sub_queries) >= 2 and len(results) > 1:
+                results = self._balance_subquery_results(
+                    results, chunk_subquery_map, sub_queries, effective_top_k
+                )
+            else:
+                results = results[:effective_top_k]
 
         # Enforce explicit document_id and structural constraints across all retrieval stages.
         results = self._enforce_structural_constraints(results, effective_filters)
@@ -914,6 +987,42 @@ class RetrievalService:
                 or (c.keyword_score is not None and c.keyword_score > 0.0)
             ]
         return kept
+
+    @staticmethod
+    def _balance_subquery_results(
+        chunks: list[RetrievedChunk],
+        chunk_subquery_map: dict[str, str],
+        sub_queries: list[str],
+        top_k: int,
+    ) -> list[RetrievedChunk]:
+        """Ensure each relevant sub-query gets top representation without forcing irrelevant docs."""
+        if len(chunks) <= top_k or len(sub_queries) < 2:
+            return chunks[:top_k]
+
+        buckets: dict[str, list[RetrievedChunk]] = {sq: [] for sq in sub_queries}
+        for ch in chunks:
+            sq = chunk_subquery_map.get(ch.chunk_id)
+            if sq in buckets:
+                buckets[sq].append(ch)
+
+        selected: list[RetrievedChunk] = []
+        selected_ids: set[str] = set()
+        for sq in sub_queries:
+            if buckets[sq] and len(selected) < top_k:
+                top_ch = buckets[sq][0]
+                selected.append(top_ch)
+                selected_ids.add(top_ch.chunk_id)
+
+        for ch in chunks:
+            if len(selected) >= top_k:
+                break
+            if ch.chunk_id not in selected_ids:
+                selected.append(ch)
+                selected_ids.add(ch.chunk_id)
+        # Preserve strict relevance order among the selected items
+        rank_by_id = {ch.chunk_id: idx for idx, ch in enumerate(chunks)}
+        selected.sort(key=lambda ch: rank_by_id.get(ch.chunk_id, len(chunks)))
+        return selected
 
     @staticmethod
     def _diversify_sections(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:

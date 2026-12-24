@@ -171,20 +171,30 @@ class JsonEvaluationRepository:
             tmp.replace(path)
         return report
 
-    def get(self, evaluation_id: str) -> Optional[EvaluationReport]:
+    def get(
+        self, evaluation_id: str, *, owner_id: Optional[str] = None
+    ) -> Optional[EvaluationReport]:
         safe_id = Path(evaluation_id).name
         path = self._dir / f"{safe_id}.json"
         if not path.is_file():
             return None
-        return EvaluationReport.model_validate_json(path.read_text(encoding="utf-8"))
+        report = EvaluationReport.model_validate_json(path.read_text(encoding="utf-8"))
+        if owner_id is not None and report.owner_id != owner_id:
+            return None
+        return report
 
-    def list_history(self, limit: int = 20) -> List[EvaluationHistoryItem]:
+    def list_history(
+        self, limit: int = 20, *, owner_id: Optional[str] = None
+    ) -> List[EvaluationHistoryItem]:
         if not self._dir.is_dir():
             return []
         reports: List[EvaluationReport] = []
         for p in self._dir.glob("*.json"):
             try:
-                reports.append(EvaluationReport.model_validate_json(p.read_text(encoding="utf-8")))
+                rep = EvaluationReport.model_validate_json(p.read_text(encoding="utf-8"))
+                if owner_id is not None and rep.owner_id != owner_id:
+                    continue
+                reports.append(rep)
             except Exception:
                 continue
         reports.sort(key=lambda r: r.timestamp, reverse=True)
@@ -417,6 +427,7 @@ class RAGEvaluationRunner:
 
         report = EvaluationReport(
             evaluation_id=str(uuid.uuid4()),
+            owner_id=self._owner_id,
             dataset_id=active_dataset.dataset_id,
             timestamp=datetime.now(timezone.utc),
             execution_mode=mode_label,

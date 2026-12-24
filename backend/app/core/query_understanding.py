@@ -338,3 +338,62 @@ def resolve_document_reference(
         status="ambiguous",
         candidate_ids=[d.document_id for d in matches],
     )
+
+
+_COMPOUND_STOPWORDS = {
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from",
+    "is", "are", "was", "were", "do", "does", "did", "how", "what", "why", "when",
+    "which", "work", "works", "differ", "between", "compare", "explain", "describe",
+}
+
+_COMPOUND_TEMPLATES = [
+    re.compile(
+        r"^\s*how\s+(?:do|does)\s+(.+?)\s+(?:and|vs\.?|versus)\s+(.+?)\s+work\s*\??\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:what\s+(?:is|are)\s+the\s+differences?\s+between|compare)\s+(.+?)\s+(?:and|vs\.?|versus|with|to)\s+(.+?)\s*\??\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:explain|describe|summarize|what\s+are|what\s+is)\s+(.+?)\s+(?:and|vs\.?|versus|as\s+well\s+as)\s+(.+?)\s*\??\s*$",
+        re.IGNORECASE,
+    ),
+]
+
+
+def _is_substantive_clause(clause: str) -> bool:
+    tokens = [
+        t.lower()
+        for t in re.findall(r"[A-Za-z0-9\-_]+", clause)
+        if t.lower() not in _COMPOUND_STOPWORDS and len(t) >= 2
+    ]
+    return len(tokens) >= 1 and len(clause.strip()) >= 4
+
+
+def extract_compound_subqueries(query: str) -> List[str]:
+    """Split explicit multi-concept compound queries into focused sub-queries.
+
+    Returns an empty list for ordinary single-concept queries so single-document
+    and standard unrestricted retrieval behavior remains unchanged.
+    """
+    cleaned = (query or "").strip().rstrip("?.!").strip()
+    if not cleaned:
+        return []
+
+    for idx, pattern in enumerate(_COMPOUND_TEMPLATES):
+        match = pattern.match(cleaned)
+        if not match:
+            continue
+        left = match.group(1).strip(" ,;:")
+        right = match.group(2).strip(" ,;:")
+        # Support 3-concept lists like "A, B, and C" in the left group
+        left_parts = [p.strip(" ,;:") for p in left.split(",") if p.strip(" ,;:")]
+        clauses = (left_parts + [right]) if 1 <= len(left_parts) <= 2 else [left, right]
+        if not all(_is_substantive_clause(c) for c in clauses):
+            return []
+        if idx == 0:
+            return [f"How does {c} work?" for c in clauses]
+        return clauses
+
+    return []

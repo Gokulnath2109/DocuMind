@@ -451,6 +451,55 @@ def test_evaluation_api_real_retrieval_integration_and_owner_isolation(tmp_path:
             real_hist = [h for h in hist_resp.json() if h["evaluation_id"] == body["evaluation_id"]]
             assert len(real_hist) == 1
             assert real_hist[0]["mean_precision_at_5"] is None
+
+            # 3. Cross-user isolation: another user must NOT see User 1's history or reports
+            assert (
+                client.post(
+                    "/api/auth/register",
+                    json={"name": "Other Eval", "email": "other-eval@example.com", "password": "Password1"},
+                ).status_code
+                == 201
+            )
+            assert (
+                client.post(
+                    "/api/auth/login",
+                    json={"email": "other-eval@example.com", "password": "Password1"},
+                ).status_code
+                == 200
+            )
+            assert client.get("/api/evaluation/history").json() == []
+            assert client.get(f"/api/evaluation/reports/{body['evaluation_id']}").status_code == 404
     finally:
         app.dependency_overrides.clear()
         close_cached_engines()
+
+
+def test_gemini_provider_retries_transient_503_before_succeeding():
+    import httpx
+    from app.llm.gemini_provider import GeminiLLMProvider
+
+    attempts = {"count": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(503, json={"error": {"message": "Temporarily unavailable"}})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Recovered answer"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12},
+            },
+        )
+
+    async def _run():
+        transport = httpx.MockTransport(_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = GeminiLLMProvider(api_key="test-key", model="gemini-3.5-flash-lite", http_client=client)
+            return await provider.generate(
+                LLMGenerationRequest(system_prompt="Sys", user_prompt="Hello")
+            )
+
+    resp = asyncio.run(_run())
+    assert attempts["count"] == 2
+    assert resp.text == "Recovered answer"
