@@ -23,6 +23,37 @@ def _meaningful_terms(text: str) -> set[str]:
     }
 
 
+def is_equation_definition(content: str, num: str) -> bool:
+    """Return True if *num* appears as a standalone/display equation label rather than a prose back-ref."""
+    if not content or not num:
+        return False
+    # Standalone line "(10.13)" or end-of-equation punctuation "..., (10.15)" or ". (10.14)"
+    if re.search(rf"(?:^|\n)\s*\({re.escape(num)}[a-z]?\)\s*[.,;:]?\s*(?:\n|$)", content):
+        return True
+    # Equation number right after comma/period at end of display math line, not preceded by "into/in/from/to/see/equation"
+    for m in re.finditer(rf"(?<![\d.])\({re.escape(num)}[a-z]?\)", content):
+        prefix = content[max(0, m.start() - 25) : m.start()].lower()
+        if not re.search(r"\b(?:into|in|from|using|according\s+to|solving|see|equation|eq\.?)\s*$", prefix):
+            after = content[m.end() : m.end() + 4]
+            if not after or after[0] in ("\n", "\r"):
+                return True
+    return False
+
+
+def is_method_block(content: str, num: str) -> bool:
+    """Return True if *content* contains the actual algorithm/method block for *num*."""
+    if not content or not num:
+        return False
+    if re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}\s*:", content, re.IGNORECASE):
+        return True
+    has_method = bool(re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE))
+    has_pseudocode = bool(
+        re.search(r"\b(?:Data|Result|Input|Output)\s*:", content)
+        or re.search(r"\buntil\s+convergence\b", content, re.IGNORECASE)
+    )
+    return has_method and has_pseudocode
+
+
 def compute_metadata_alignment(
     chunk: RetrievedChunk,
     query: str,
@@ -110,28 +141,33 @@ def compute_metadata_alignment(
         and qual not in ("section", "subsection")
     ]
     matched_dotted: List[str] = []
+    id_weight_sum = 0.0
     if q_qualified and chunk.content:
         for qual, num in q_qualified:
             if qual == "method":
-                matched = bool(
-                    re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE)
-                )
+                if is_method_block(chunk.content, num):
+                    matched_dotted.append(f"{qual}:{num}:block")
+                    id_weight_sum += 1.25
+                elif re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE):
+                    matched_dotted.append(f"{qual}:{num}")
+                    id_weight_sum += 0.65
             elif qual == "figure":
-                matched = bool(
-                    re.search(rf"\b(?:figure|fig\.?)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE)
-                )
+                if re.search(rf"\b(?:figure|fig\.?)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE):
+                    matched_dotted.append(f"{qual}:{num}")
+                    id_weight_sum += 1.0
             elif qual == "table":
-                matched = bool(
-                    re.search(rf"\b(?:table|tbl\.?)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE)
-                )
+                if re.search(rf"\b(?:table|tbl\.?)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE):
+                    matched_dotted.append(f"{qual}:{num}")
+                    id_weight_sum += 1.0
             else:
-                matched = bool(
-                    re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", chunk.content, re.IGNORECASE)
-                )
-            if matched:
-                matched_dotted.append(f"{qual}:{num}" if qual else num)
+                if is_equation_definition(chunk.content, num):
+                    matched_dotted.append(f"{qual or 'eq'}:{num}:def")
+                    id_weight_sum += 1.15
+                elif re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", chunk.content, re.IGNORECASE):
+                    matched_dotted.append(f"{qual}:{num}" if qual else num)
+                    id_weight_sum += 0.35
         if matched_dotted:
-            ratio = len(matched_dotted) / len(q_qualified)
+            ratio = min(1.2, id_weight_sum / len(q_qualified))
             score += 0.40 * ratio
             signals.append(f"exact_identifier_match:{','.join(matched_dotted)}")
 

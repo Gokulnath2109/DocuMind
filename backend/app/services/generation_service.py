@@ -7,6 +7,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
 from app.core.config import Settings
 from app.core.keyword_search import tokenize_keywords
+from app.core.query_understanding import extract_qualified_identifiers
 from app.llm.base import BaseLLMProvider, LLMGenerationRequest
 from app.llm.factory import create_llm_provider
 from app.prompts.rag_prompts import INSUFFICIENT_CONTEXT_ANSWER, build_rag_prompt
@@ -292,6 +293,17 @@ def _classify_context_sufficiency(
 class GenerationService:
     """Orchestrates Modules 7 & 8 retrieval with provider-independent LLM generation."""
 
+    def _resolve_max_output_tokens(
+        self,
+        question: str,
+        requested: Optional[int],
+    ) -> int:
+        if requested is not None:
+            return requested
+        if len(extract_qualified_identifiers(question)) >= 2:
+            return max(self._settings.llm_max_output_tokens, 1536)
+        return self._settings.llm_max_output_tokens
+
     def __init__(
         self,
         settings: Settings,
@@ -317,10 +329,8 @@ class GenerationService:
             if request.temperature is not None
             else self._settings.llm_temperature
         )
-        max_output_tokens = (
-            request.max_output_tokens
-            if request.max_output_tokens is not None
-            else self._settings.llm_max_output_tokens
+        max_output_tokens = self._resolve_max_output_tokens(
+            request.question, request.max_output_tokens
         )
         timeout_seconds = (
             request.timeout_seconds
@@ -538,10 +548,8 @@ class GenerationService:
             if request.temperature is not None
             else self._settings.llm_temperature
         )
-        max_output_tokens = (
-            request.max_output_tokens
-            if request.max_output_tokens is not None
-            else self._settings.llm_max_output_tokens
+        max_output_tokens = self._resolve_max_output_tokens(
+            request.question, request.max_output_tokens
         )
         timeout_seconds = (
             request.timeout_seconds

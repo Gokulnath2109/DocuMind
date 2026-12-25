@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import re
 from typing import Any, Dict, Optional, Sequence
 
+from app.core.query_understanding import extract_qualified_identifiers
+from app.core.text_cleaner import normalize_math_glyphs
 from app.schemas.retrieval import RetrievedChunk
 
 INSUFFICIENT_CONTEXT_ANSWER = (
@@ -91,7 +93,7 @@ def build_rag_prompt(
     context_blocks = []
     for idx, chunk in enumerate(chunks, start=1):
         location = format_source_location(chunk.source_metadata)
-        safe_content = sanitize_untrusted_text(chunk.content)
+        safe_content = normalize_math_glyphs(sanitize_untrusted_text(chunk.content))
         block = (
             f'<document_chunk source="Source {idx}" '
             f'document_id="{chunk.document_id}" '
@@ -114,6 +116,15 @@ def build_rag_prompt(
             "</conversation_history>\n\n"
         )
 
+    is_multipart_math = len(extract_qualified_identifiers(question)) >= 2
+    depth_instruction = (
+        "If all parts are answered, provide a complete, structured explanation covering every requested "
+        "equation, derivation step, and algorithm step in sequence using valid mathematical notation (LaTeX), "
+        "and cite [Source N] for every supported claim. "
+        if is_multipart_math
+        else "If all parts are answered, answer concisely and cite [Source N]. "
+    )
+
     user_prompt = (
         f"{history_section}"
         "<retrieved_context>\n"
@@ -123,7 +134,7 @@ def build_rag_prompt(
         f"{safe_question}\n"
         "</user_question>\n\n"
         "First identify any facts in <retrieved_context> relevant to <user_question>. "
-        "If all parts are answered, answer concisely and cite [Source N]. "
+        f"{depth_instruction}"
         "If only partial relevant facts exist, begin with \"According to the provided documents, ...\", "
         "state only the supported facts with [Source N], and clearly state what the documents do not establish. "
         f"Only if no relevant facts exist in <retrieved_context>, respond with: \"{INSUFFICIENT_CONTEXT_ANSWER}\""

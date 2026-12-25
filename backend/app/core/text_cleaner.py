@@ -13,6 +13,23 @@ _HORIZONTAL_SPACE_RE = re.compile(r"[ \t\u00a0]+")
 _EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
 # Collapse TOC dot-leader sequences (e.g. ". . . . ." or ".....") cleanly.
 _DOT_LEADERS_RE = re.compile(r"(?:\.\s*){4,}")
+# TeX \hat accent extracted as ASCII 'b' immediately before a Mathematical Alphanumeric Symbol.
+_TEX_HAT_GLYPH_RE = re.compile(r"(?<![A-Za-z])b([\U0001D400-\U0001D7FF])")
+# TeX inline \sum glyph extracted as 'Í' (U+00CD) before a math variable/subscript.
+_TEX_INLINE_SUM_RE = re.compile(r"Í(?=[\s\n]*(?:[\U0001D400-\U0001D7FF]|[inmkMN]\s*=))")
+
+
+def normalize_math_glyphs(text: str) -> str:
+    """Normalize known PDF TeX mathematical glyph extraction artifacts safely."""
+    if not text:
+        return ""
+    # Strip vertical presentation variation selector on N-ary summation
+    out = text.replace("\u2211\ufe01", "\u2211")
+    # Convert 'b' + math alphanumeric symbol (e.g. b𝚺, b𝝁, b𝜋, b𝜽) to combining hat form
+    out = _TEX_HAT_GLYPH_RE.sub("\\1\u0302", out)
+    # Convert inline TeX \sum artifact 'Í' before math subscript/variable to '∑'
+    out = _TEX_INLINE_SUM_RE.sub("\u2211", out)
+    return out
 
 
 def clean_text(text: str) -> str:
@@ -33,6 +50,7 @@ def clean_text(text: str) -> str:
     # 3. Strip control characters and invisible zero-width artifacts.
     normalized = _CONTROL_CHARS_RE.sub("", normalized)
     normalized = _INVISIBLE_CHARS_RE.sub("", normalized)
+    normalized = normalize_math_glyphs(normalized)
 
     # 4. Collapse excessive TOC dot-leader sequences before line normalization.
     normalized = _DOT_LEADERS_RE.sub(" ... ", normalized)

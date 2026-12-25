@@ -112,7 +112,7 @@ def test_metadata_alignment_boosts_exact_dotted_identifier_match():
     eq_chunk = _chunk(
         "c-eq",
         606,
-        "The complete-data log-likelihood is given by Equation (10.13).",
+        "The complete-data log-likelihood is given by:\n(10.13)",
         rerank_score=2.8,
     )
     score_eq, info_eq = compute_metadata_alignment(eq_chunk, query, intent)

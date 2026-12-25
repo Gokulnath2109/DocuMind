@@ -22,6 +22,8 @@ from app.core.keyword_search import (
 )
 from app.core.metadata_retrieval import (
     apply_metadata_reranking,
+    is_equation_definition,
+    is_method_block,
     slice_chunk_to_exact_page,
 )
 from app.core.query_understanding import (
@@ -675,8 +677,12 @@ class RetrievalService:
             ):
                 results = self._diversify_sections(results)
             if len(qualified_ids) >= 2 and len(results) > 1:
+                context_cap = min(
+                    max(effective_top_k, self._settings.max_context_chunks) + 2,
+                    self._settings.max_top_k,
+                )
                 results = self._prioritize_identifier_coverage(
-                    results, qualified_ids, effective_top_k
+                    results, qualified_ids, context_cap
                 )
             elif len(sub_queries) >= 2 and len(results) > 1:
                 results = self._balance_subquery_results(
@@ -693,8 +699,12 @@ class RetrievalService:
             if use_metadata_aware and intent is not None and results:
                 results = apply_metadata_reranking(results, cleaned_query, intent, max_bonus=0.08)
             if len(qualified_ids) >= 2 and len(results) > 1:
+                context_cap = min(
+                    max(effective_top_k, self._settings.max_context_chunks) + 2,
+                    self._settings.max_top_k,
+                )
                 results = self._prioritize_identifier_coverage(
-                    results, qualified_ids, effective_top_k
+                    results, qualified_ids, context_cap
                 )
             elif len(sub_queries) >= 2 and len(results) > 1:
                 results = self._balance_subquery_results(
@@ -840,11 +850,14 @@ class RetrievalService:
                     message="max_context_tokens and max_context_chars must be > 0.",
                     status_code=status.HTTP_400_BAD_REQUEST,
                 )
+            max_ctx_chunks = min(effective_top_k, self._settings.max_context_chunks)
+            if len(qualified_ids) >= 2:
+                max_ctx_chunks = max(max_ctx_chunks, min(len(results), self._settings.max_context_chunks + 2))
             if timer is not None:
                 with timer.measure("context_selection_ms"):
                     results, total_tokens = select_context_chunks(
                         results,
-                        max_chunks=min(effective_top_k, self._settings.max_context_chunks),
+                        max_chunks=max_ctx_chunks,
                         max_tokens=max_tok,
                         max_chars=max_chr,
                         preserve_document_order=request.preserve_document_order,
@@ -852,7 +865,7 @@ class RetrievalService:
             else:
                 results, total_tokens = select_context_chunks(
                     results,
-                    max_chunks=min(effective_top_k, self._settings.max_context_chunks),
+                    max_chunks=max_ctx_chunks,
                     max_tokens=max_tok,
                     max_chars=max_chr,
                     preserve_document_order=request.preserve_document_order,
@@ -1027,7 +1040,7 @@ class RetrievalService:
         qualified_ids: list[tuple[Optional[str], str]],
         top_k: int,
     ) -> list[RetrievedChunk]:
-        """Ensure each requested equation/method identifier gets its best evidence chunk first."""
+        """Ensure each requested equation/method identifier gets its best definition/block chunk first."""
         if len(chunks) <= 1 or not qualified_ids:
             return chunks[:top_k]
 
@@ -1044,7 +1057,18 @@ class RetrievalService:
             if not matching:
                 continue
 
-            # Pick the best chunk not yet selected if possible, or already selected
+            # Rank definition chunks / method blocks ahead of prose back-references
+            if qual == "method":
+                matching.sort(key=lambda ch: (0 if is_method_block(ch.content, num) else 1))
+            elif qual in ("equation", None):
+                matching.sort(key=lambda ch: (0 if is_equation_definition(ch.content, num) else 1))
+
+            best_is_def = (
+                is_method_block(matching[0].content, num)
+                if qual == "method"
+                else is_equation_definition(matching[0].content, num)
+            )
+
             for ch in matching:
                 parts = {
                     (num, (m.group(1) or "").lower())
@@ -1054,10 +1078,21 @@ class RetrievalService:
                 if ch.chunk_id in selected_ids:
                     covered_parts |= parts
                     continue
-                if not any(
+                already_def_covered = any(
+                    (
+                        is_method_block(s.content, num)
+                        if qual == "method"
+                        else is_equation_definition(s.content, num)
+                    )
+                    for s in selected
+                    if RetrievalService._chunk_matches_qualified_id(s, qual, num)
+                )
+                already_any_covered = any(
                     RetrievalService._chunk_matches_qualified_id(s, qual, num)
                     for s in selected
-                ) or any(p[1] for p in new_parts):
+                )
+                need_def = best_is_def and not already_def_covered
+                if not already_any_covered or need_def or any(p[1] for p in new_parts):
                     selected.append(ch)
                     selected_ids.add(ch.chunk_id)
                     covered_parts |= parts
