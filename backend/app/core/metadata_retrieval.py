@@ -3,10 +3,11 @@
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from app.core.query_understanding import QueryMetadataIntent
+from app.core.query_understanding import QueryMetadataIntent, extract_qualified_identifiers
 from app.schemas.retrieval import RetrievedChunk
 
-_WORD_RE = re.compile(r"[a-zA-Z0-9_]+")
+_WORD_RE = re.compile(r"\b\d+(?:\.\d+)+|\w+")
+_DOTTED_ID_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?)\b")
 _STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for",
     "of", "and", "or", "with", "by", "from", "what", "which", "who", "how", "why",
@@ -100,6 +101,40 @@ def compute_metadata_alignment(
         score += 0.10
         signals.append(f"inferred_structure_type:{chunk_st}")
 
+    # 5. Qualified exact dotted-identifier match (e.g., Method 10.3 vs Equation (10.3), 10.16a/b/c)
+    q_qualified = [
+        (qual, num)
+        for qual, num in extract_qualified_identifiers(query or "")
+        if num != str(intent.explicit_section_number or "")
+        and num != str(intent.explicit_subsection_number or "")
+        and qual not in ("section", "subsection")
+    ]
+    matched_dotted: List[str] = []
+    if q_qualified and chunk.content:
+        for qual, num in q_qualified:
+            if qual == "method":
+                matched = bool(
+                    re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE)
+                )
+            elif qual == "figure":
+                matched = bool(
+                    re.search(rf"\b(?:figure|fig\.?)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE)
+                )
+            elif qual == "table":
+                matched = bool(
+                    re.search(rf"\b(?:table|tbl\.?)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE)
+                )
+            else:
+                matched = bool(
+                    re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", chunk.content, re.IGNORECASE)
+                )
+            if matched:
+                matched_dotted.append(f"{qual}:{num}" if qual else num)
+        if matched_dotted:
+            ratio = len(matched_dotted) / len(q_qualified)
+            score += 0.40 * ratio
+            signals.append(f"exact_identifier_match:{','.join(matched_dotted)}")
+
     bounded = round(min(1.0, score), 4)
     matched_info = {
         k: v
@@ -136,8 +171,14 @@ def apply_metadata_reranking(
             if chunk.rerank_score is not None
             else (chunk.rrf_score if chunk.rrf_score is not None else chunk.similarity_score)
         )
-        # Preserve original rank stability when metadata score is 0; add small bounded bonus
-        combined = float(base_signal) + (max_bonus * meta_score) - (rank_idx * 1e-6)
+        # Preserve original rank stability when metadata score is 0; add small bounded bonus,
+        # plus a stronger boost when the chunk contains an explicit dotted identifier (e.g. 10.13, 10.3).
+        has_id_match = any(
+            s.startswith("exact_identifier_match:")
+            for s in (matched_info.get("signals") or [])
+        )
+        id_bonus = 2.5 * meta_score if (has_id_match and chunk.rerank_score is not None) else 0.0
+        combined = float(base_signal) + (max_bonus * meta_score) + id_bonus - (rank_idx * 1e-6)
         updated = chunk.model_copy(
             update={
                 "metadata_score": meta_score,

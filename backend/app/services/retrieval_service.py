@@ -1,6 +1,7 @@
 """Read-only semantic retrieval service using BGE query embeddings and Qdrant."""
 
 import math
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -27,6 +28,7 @@ from app.core.query_understanding import (
     DocumentResolutionResult,
     QueryMetadataIntent,
     extract_compound_subqueries,
+    extract_qualified_identifiers,
     parse_query_intent,
     resolve_document_reference,
 )
@@ -488,12 +490,11 @@ class RetrievalService:
                 keyword_weight=self._settings.hybrid_keyword_weight,
             )
 
-        has_doc_or_structural_scope = bool(
+        has_structural_scope = bool(
             effective_filters
             and any(
                 v is not None
                 for v in (
-                    effective_filters.document_id,
                     effective_filters.chapter,
                     effective_filters.chapter_number,
                     effective_filters.section,
@@ -504,9 +505,18 @@ class RetrievalService:
                 )
             )
         )
+        qualified_ids = (
+            [
+                (qual, num)
+                for qual, num in extract_qualified_identifiers(cleaned_query)
+                if qual not in ("section", "subsection")
+            ]
+            if use_metadata_aware
+            else []
+        )
         sub_queries = (
             extract_compound_subqueries(cleaned_query)
-            if (use_metadata_aware and not has_doc_or_structural_scope)
+            if (use_metadata_aware and not has_structural_scope)
             else []
         )
         chunk_subquery_map: dict[str, str] = {}
@@ -518,6 +528,36 @@ class RetrievalService:
             ]
             merged: list[RetrievedChunk] = []
             seen_ids: set[str] = set()
+
+            # Reserve strongest exact-identifier matches first so broad topic sub-queries
+            # cannot crowd out requested equation or method chunks before reranking.
+            if qualified_ids:
+                for qual, num in qualified_ids:
+                    matched_for_id: list[tuple[str, RetrievedChunk]] = []
+                    for sq, lst in zip(sub_queries, sub_lists):
+                        for ch in lst:
+                            if self._chunk_matches_qualified_id(ch, qual, num):
+                                matched_for_id.append((sq, ch))
+                    if not matched_for_id:
+                        kw_hits = self._run_keyword_search(
+                            query=num,
+                            top_k=5,
+                            filters=effective_filters,
+                            owner_id=owner_id,
+                        )
+                        for ch in kw_hits:
+                            if self._chunk_matches_qualified_id(ch, qual, num):
+                                matched_for_id.append((cleaned_query, ch))
+                    added_for_id = 0
+                    for sq, ch in matched_for_id:
+                        if ch.chunk_id not in seen_ids:
+                            seen_ids.add(ch.chunk_id)
+                            chunk_subquery_map[ch.chunk_id] = sq
+                            merged.append(ch)
+                            added_for_id += 1
+                            if added_for_id >= 2:
+                                break
+
             max_len = max((len(lst) for lst in sub_lists), default=0)
             for idx in range(max_len):
                 for sq, lst in zip(sub_queries, sub_lists):
@@ -606,9 +646,23 @@ class RetrievalService:
                     )
                 )
             )
+            protected_chunk_ids = {
+                c.chunk_id
+                for c in results
+                if qualified_ids
+                and (
+                    c.similarity_score > 0.0
+                    or (c.keyword_score is not None and c.keyword_score > 0.0)
+                )
+                and any(
+                    self._chunk_matches_qualified_id(c, qual, num)
+                    for qual, num in qualified_ids
+                )
+            }
             results = self._filter_relevant_reranked(
                 results,
                 has_structural_constraint=has_structural_constraint,
+                protected_chunk_ids=protected_chunk_ids,
             )
             results = self._blend_rerank_with_prior(results, pre_rerank_ranks)
             if use_metadata_aware and intent is not None and results:
@@ -620,7 +674,11 @@ class RetrievalService:
                 and len(results) > 1
             ):
                 results = self._diversify_sections(results)
-            if len(sub_queries) >= 2 and len(results) > 1:
+            if len(qualified_ids) >= 2 and len(results) > 1:
+                results = self._prioritize_identifier_coverage(
+                    results, qualified_ids, effective_top_k
+                )
+            elif len(sub_queries) >= 2 and len(results) > 1:
                 results = self._balance_subquery_results(
                     results, chunk_subquery_map, sub_queries, effective_top_k
                 )
@@ -634,7 +692,11 @@ class RetrievalService:
             )
             if use_metadata_aware and intent is not None and results:
                 results = apply_metadata_reranking(results, cleaned_query, intent, max_bonus=0.08)
-            if len(sub_queries) >= 2 and len(results) > 1:
+            if len(qualified_ids) >= 2 and len(results) > 1:
+                results = self._prioritize_identifier_coverage(
+                    results, qualified_ids, effective_top_k
+                )
+            elif len(sub_queries) >= 2 and len(results) > 1:
                 results = self._balance_subquery_results(
                     results, chunk_subquery_map, sub_queries, effective_top_k
                 )
@@ -713,7 +775,8 @@ class RetrievalService:
             results = sliced_results
 
         # When preserve_document_order is enabled with context selection, include immediate
-        # next-chunk neighbor of the top hit if budget allows (for concepts split across pages).
+        # neighbors of the top hit (and forward continuation if under top_k) so multi-page
+        # algorithms/derivations are not truncated prematurely.
         if (
             use_context
             and request.preserve_document_order
@@ -722,9 +785,18 @@ class RetrievalService:
         ):
             top_hit = results[0]
             existing_ids = {c.chunk_id for c in results}
-            neighbor_indices = [
+            same_doc_indices = sorted(
+                c.chunk_index for c in results if c.document_id == top_hit.document_id
+            )
+            max_same_doc_idx = same_doc_indices[-1] if same_doc_indices else top_hit.chunk_index
+            neighbor_indices_set = {
                 idx for idx in (top_hit.chunk_index - 1, top_hit.chunk_index + 1) if idx >= 1
-            ]
+            }
+            if len(results) < effective_top_k:
+                neighbor_indices_set.add(max_same_doc_idx + 1)
+                if len(results) + 1 < effective_top_k:
+                    neighbor_indices_set.add(max_same_doc_idx + 2)
+            neighbor_indices = sorted(neighbor_indices_set)
             neighbors = self._qdrant_repository.get_chunks_by_indices(
                 top_hit.document_id,
                 neighbor_indices,
@@ -925,21 +997,100 @@ class RetrievalService:
         return out
 
     @staticmethod
+    def _chunk_matches_qualified_id(
+        chunk: RetrievedChunk,
+        qual: Optional[str],
+        num: str,
+    ) -> bool:
+        content = chunk.content or ""
+        if not content:
+            return False
+        if qual == "method":
+            return bool(
+                re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
+            )
+        if qual == "figure":
+            return bool(
+                re.search(rf"\b(?:figure|fig\.?)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
+            )
+        if qual == "table":
+            return bool(
+                re.search(rf"\b(?:table|tbl\.?)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
+            )
+        return bool(
+            re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", content, re.IGNORECASE)
+        )
+
+    @staticmethod
+    def _prioritize_identifier_coverage(
+        chunks: list[RetrievedChunk],
+        qualified_ids: list[tuple[Optional[str], str]],
+        top_k: int,
+    ) -> list[RetrievedChunk]:
+        """Ensure each requested equation/method identifier gets its best evidence chunk first."""
+        if len(chunks) <= 1 or not qualified_ids:
+            return chunks[:top_k]
+
+        selected: list[RetrievedChunk] = []
+        selected_ids: set[str] = set()
+        covered_parts: set[tuple[str, str]] = set()
+
+        for qual, num in qualified_ids:
+            part_re = re.compile(rf"(?<![\d.]){re.escape(num)}([a-z])?(?!\d)", re.IGNORECASE)
+            matching = [
+                ch for ch in chunks
+                if RetrievalService._chunk_matches_qualified_id(ch, qual, num)
+            ]
+            if not matching:
+                continue
+
+            # Pick the best chunk not yet selected if possible, or already selected
+            for ch in matching:
+                parts = {
+                    (num, (m.group(1) or "").lower())
+                    for m in part_re.finditer(ch.content or "")
+                }
+                new_parts = parts - covered_parts
+                if ch.chunk_id in selected_ids:
+                    covered_parts |= parts
+                    continue
+                if not any(
+                    RetrievalService._chunk_matches_qualified_id(s, qual, num)
+                    for s in selected
+                ) or any(p[1] for p in new_parts):
+                    selected.append(ch)
+                    selected_ids.add(ch.chunk_id)
+                    covered_parts |= parts
+                    if len(selected) >= top_k:
+                        break
+            if len(selected) >= top_k:
+                break
+
+        for ch in chunks:
+            if len(selected) >= top_k:
+                break
+            if ch.chunk_id not in selected_ids:
+                selected.append(ch)
+                selected_ids.add(ch.chunk_id)
+        return selected[:top_k]
+
+    @staticmethod
     def _filter_relevant_reranked(
         chunks: list[RetrievedChunk],
         has_structural_constraint: bool = False,
+        protected_chunk_ids: Optional[set[str]] = None,
     ) -> list[RetrievedChunk]:
         """Keep only genuinely relevant reranked candidates without forcing a fixed count."""
         if not chunks:
             return []
+        protected = protected_chunk_ids or set()
         scores = [c.rerank_score for c in chunks if c.rerank_score is not None]
         if not scores:
             return chunks
 
         top_r = max(scores)
         # All candidates strongly rejected by CrossEncoder -> return empty for safe refusal,
-        # unless an explicit structural constraint matched chunks with positive semantic/lexical signal
-        # (e.g. meta-structural queries like "Summarize Chapter 2 only" or "concepts on page 32").
+        # unless an explicit structural constraint or protected identifier matched with positive signal.
         if top_r <= -3.5:
             if has_structural_constraint:
                 return [
@@ -948,12 +1099,15 @@ class RetrievalService:
                     if c.similarity_score > 0.0
                     or (c.keyword_score is not None and c.keyword_score > 0.0)
                 ]
-            return []
+            return [c for c in chunks if c.chunk_id in protected]
 
         kept: list[RetrievedChunk] = []
         for chunk in chunks:
             r_score = chunk.rerank_score
             if r_score is None:
+                continue
+            if chunk.chunk_id in protected:
+                kept.append(chunk)
                 continue
             if top_r >= 1.0:
                 # When CrossEncoder finds at least one strong positive match, reject negative-logit
@@ -961,7 +1115,12 @@ class RetrievalService:
                 if r_score > 0.0:
                     kept.append(chunk)
             elif top_r > 0.0:
-                if r_score > 0.0:
+                if has_structural_constraint and (
+                    chunk.similarity_score > 0.0
+                    or (chunk.keyword_score is not None and chunk.keyword_score > 0.0)
+                ):
+                    kept.append(chunk)
+                elif r_score > 0.0:
                     kept.append(chunk)
                 elif r_score != 0.0 and r_score >= -0.75:
                     kept.append(chunk)

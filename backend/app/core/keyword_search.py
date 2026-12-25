@@ -7,7 +7,7 @@ from typing import Dict, List, Sequence, Tuple
 
 from app.schemas.retrieval import RetrievedChunk
 
-_WORD_RE = re.compile(r"\w+")
+_WORD_RE = re.compile(r"\d+(?:\.\d+)+|\w+")
 
 _STOPWORDS = frozenset(
     {

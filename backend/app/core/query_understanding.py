@@ -25,6 +25,18 @@ _SUBSECTION_REF_RE = re.compile(
 _SECTION_REF_RE = re.compile(
     r"\b(?:section|sec\.?)?\s*(\d+\.\d+)\b", re.IGNORECASE
 )
+_EXPLICIT_SUBSECTION_REF_RE = re.compile(
+    r"\b(?:subsection|subsec\.?|section|sec\.?|§)\s*(\d+\.\d+\.\d+)\b", re.IGNORECASE
+)
+_EXPLICIT_SECTION_REF_RE = re.compile(
+    r"\b(?:section|sec\.?|§)\s*(\d+\.\d+)\b", re.IGNORECASE
+)
+_NON_SECTION_NUMBER_PREFIX_RE = re.compile(
+    r"(?:\b(?:method|algorithm|alg\.?|equation|equations|eq\.?|eqs\.?|figure|fig\.?|table|tbl\.?|"
+    r"theorem|lemma|proposition|corollary|definition|example|exercise|problem|listing|box|step|"
+    r"python|version|v)\s*[([]?\s*$|[([]\s*$)",
+    re.IGNORECASE,
+)
 _PAGE_REF_RE = re.compile(
     r"\b(?:on\s+page|page|pg\.?|p\.)\s*(\d{1,4})\b", re.IGNORECASE
 )
@@ -132,6 +144,23 @@ class QueryMetadataIntent:
         }
 
 
+def _find_structural_ref(
+    query: str,
+    explicit_re: re.Pattern[str],
+    bare_re: re.Pattern[str],
+) -> Optional[str]:
+    """Match explicit section/subsection refs, or bare X.Y only when not an equation/method/figure ref."""
+    m_exp = explicit_re.search(query)
+    if m_exp:
+        return m_exp.group(1)
+    for m in bare_re.finditer(query):
+        prefix = query[: m.start(1)]
+        if _NON_SECTION_NUMBER_PREFIX_RE.search(prefix):
+            continue
+        return m.group(1)
+    return None
+
+
 def parse_query_intent(
     query: str,
     explicit_filters: Optional[RetrievalFilters] = None,
@@ -178,15 +207,14 @@ def parse_query_intent(
             intent.constraint_sources["chapter_number"] = "explicit_query"
 
     if intent.explicit_subsection_number is None and intent.explicit_subsection is None:
-        m_sub = _SUBSECTION_REF_RE.search(query)
-        if m_sub:
-            intent.explicit_subsection_number = m_sub.group(1)
+        sub_num = _find_structural_ref(query, _EXPLICIT_SUBSECTION_REF_RE, _SUBSECTION_REF_RE)
+        if sub_num:
+            intent.explicit_subsection_number = sub_num
             intent.constraint_sources["subsection_number"] = "explicit_query"
 
     if intent.explicit_section_number is None and intent.explicit_section is None:
-        m_sec = _SECTION_REF_RE.search(query)
-        if m_sec:
-            sec_num = m_sec.group(1)
+        sec_num = _find_structural_ref(query, _EXPLICIT_SECTION_REF_RE, _SECTION_REF_RE)
+        if sec_num:
             # Avoid colliding with subsection prefix if subsection already matched
             if not (
                 intent.explicit_subsection_number
@@ -371,14 +399,161 @@ def _is_substantive_clause(clause: str) -> bool:
     return len(tokens) >= 1 and len(clause.strip()) >= 4
 
 
-def extract_compound_subqueries(query: str) -> List[str]:
-    """Split explicit multi-concept compound queries into focused sub-queries.
+_DOTTED_ID_RE_LOCAL = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
+_QUALIFIED_ID_SCAN_RE = re.compile(
+    r"(?:\b(?P<qual>methods?|algorithms?|alg\.?|equations?|eqs?\.?|figures?|figs?\.?|"
+    r"tables?|tbls?\.?|sections?|secs?\.?|subsections?|subsecs?\.?)\s*)?"
+    r"[([]?(?P<num>\d+\.\d+(?:\.\d+)?)[)\]]?(?P<part>[a-z])?(?!\d)",
+    re.IGNORECASE,
+)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.?!]\s+")
 
-    Returns an empty list for ordinary single-concept queries so single-document
-    and standard unrestricted retrieval behavior remains unchanged.
+
+def _canonical_qualifier(raw_qual: Optional[str]) -> Optional[str]:
+    if not raw_qual:
+        return None
+    q = raw_qual.lower().rstrip(".")
+    if q.startswith(("method", "algorithm", "alg")):
+        return "method"
+    if q.startswith(("equation", "eq")):
+        return "equation"
+    if q.startswith(("figure", "fig")):
+        return "figure"
+    if q.startswith(("table", "tbl")):
+        return "table"
+    if q.startswith(("subsection", "subsec")):
+        return "subsection"
+    if q.startswith(("section", "sec")):
+        return "section"
+    return q
+
+
+def extract_qualified_identifiers(query: str) -> List[tuple[Optional[str], str]]:
+    """Extract (canonical_qualifier, dotted_number) pairs in appearance order.
+
+    Propagates plural qualifiers such as 'Equations (10.13), (10.14), (10.15)'
+    to subsequent parenthesized items in the same list.
     """
-    cleaned = (query or "").strip().rstrip("?.!").strip()
+    if not query:
+        return []
+    results: List[tuple[Optional[str], str]] = []
+    seen: set[tuple[Optional[str], str]] = set()
+    active_list_qual: Optional[str] = None
+    last_end = 0
+
+    for m in _QUALIFIED_ID_SCAN_RE.finditer(query):
+        num = m.group("num")
+        raw_qual = m.group("qual")
+        qual = _canonical_qualifier(raw_qual)
+        between = query[last_end : m.start()]
+        if qual is not None:
+            active_list_qual = qual if (raw_qual and raw_qual.lower().endswith("s")) else None
+        elif active_list_qual is not None and re.match(r"^[\s,()\[\]and]+$", between, re.IGNORECASE):
+            qual = active_list_qual
+        else:
+            active_list_qual = None
+        last_end = m.end()
+
+        key = (qual, num)
+        if key not in seen:
+            seen.add(key)
+            results.append(key)
+
+    return results
+
+
+def _normalize_compound_clauses(clauses: List[str]) -> List[str]:
+    """Propagate shared topic suffixes and resolve simple 'its/their' back-references."""
+    if len(clauses) < 2:
+        return clauses
+
+    first = clauses[0]
+    last = clauses[-1]
+
+    # Resolve "what are its main types" -> "main types of <first>"
+    out = list(clauses)
+    for idx in range(1, len(out)):
+        m_pron = re.match(
+            r"^(?:what\s+(?:is|are)\s+)?(?:its|their)\s+(.+)$",
+            out[idx],
+            re.IGNORECASE,
+        )
+        if m_pron:
+            out[idx] = f"{m_pron.group(1).strip()} of {first}"
+
+    # Propagate "Equation" prefix for lists like "Equations (10.13), (10.15), and (10.16)..."
+    if re.match(r"^equations?\b", first, re.IGNORECASE):
+        for idx in range(1, len(out)):
+            if re.match(r"^\(?\d+\.\d+", out[idx]):
+                out[idx] = f"Equation {out[idx]}"
+
+    # Propagate shared trailing " of/for/in <topic>" from last clause to earlier short clauses,
+    # unless the clause already has an explicit numbered reference (e.g. Equation 10.13).
+    m_suf = re.search(r"\s+((?:of|for|in)\s+(.+))$", out[-1], re.IGNORECASE)
+    if m_suf:
+        shared_suffix = m_suf.group(1).strip()
+        topic_tail = m_suf.group(2).strip().lower()
+        for idx in range(len(out) - 1):
+            low_clause = out[idx].lower()
+            if (
+                not re.search(r"\b(?:of|for|in)\b", out[idx], re.IGNORECASE)
+                and not _DOTTED_ID_RE_LOCAL.search(out[idx])
+                and topic_tail not in low_clause
+            ):
+                out[idx] = f"{out[idx]} {shared_suffix}"
+
+    return out
+
+
+def extract_compound_subqueries(query: str) -> List[str]:
+    """Split explicit multi-concept or multi-equation queries into focused sub-queries.
+
+    Prevents splitting across sentence boundaries and preserves the original topic
+    alongside focused identifier queries when multiple equations/methods are requested.
+    """
+    raw = (query or "").strip()
+    cleaned = raw.rstrip("?.!").strip()
     if not cleaned:
+        return []
+
+    # Multi-equation / multi-identifier decomposition (e.g. Equations 10.13, 10.14, 10.15, 10.16, Method 10.3)
+    qualified_ids = [
+        (qual, num)
+        for qual, num in extract_qualified_identifiers(cleaned)
+        if qual not in ("section", "subsection")
+    ]
+    if len(qualified_ids) >= 2:
+        sub_queries: List[str] = []
+        seen_sq: set[str] = set()
+
+        # Preserve the primary explanatory sentence/topic first when multi-sentence or topical
+        sentences = [s.strip() for s in _SENTENCE_BOUNDARY_RE.split(cleaned) if s.strip()]
+        if len(sentences) >= 2:
+            topic_sentence = sentences[0].rstrip("?.!").strip()
+            if _is_substantive_clause(topic_sentence):
+                sub_queries.append(topic_sentence)
+                seen_sq.add(topic_sentence.lower())
+
+        for qual, num in qualified_ids:
+            if qual == "method":
+                sq = f"Method {num}"
+            elif qual == "equation":
+                sq = f"Equation ({num})"
+            elif qual == "figure":
+                sq = f"Figure {num}"
+            elif qual == "table":
+                sq = f"Table {num}"
+            else:
+                sq = num
+            if sq.lower() not in seen_sq:
+                seen_sq.add(sq.lower())
+                sub_queries.append(sq)
+
+        if len(sub_queries) >= 2:
+            return sub_queries
+
+    # Never apply single-sentence compound templates across sentence boundaries
+    if _SENTENCE_BOUNDARY_RE.search(cleaned):
         return []
 
     for idx, pattern in enumerate(_COMPOUND_TEMPLATES):
@@ -390,6 +565,7 @@ def extract_compound_subqueries(query: str) -> List[str]:
         # Support 3-concept lists like "A, B, and C" in the left group
         left_parts = [p.strip(" ,;:") for p in left.split(",") if p.strip(" ,;:")]
         clauses = (left_parts + [right]) if 1 <= len(left_parts) <= 2 else [left, right]
+        clauses = _normalize_compound_clauses(clauses)
         if not all(_is_substantive_clause(c) for c in clauses):
             return []
         if idx == 0:
