@@ -558,24 +558,35 @@ def extract_compound_subqueries(query: str) -> List[str]:
         if len(sub_queries) >= 2:
             return sub_queries
 
-    # Never apply single-sentence compound templates across sentence boundaries
-    if _SENTENCE_BOUNDARY_RE.search(cleaned):
-        return []
-
-    for idx, pattern in enumerate(_COMPOUND_TEMPLATES):
-        match = pattern.match(cleaned)
-        if not match:
+    # Apply compound templates independently within each sentence (never across sentence boundaries)
+    sentences = [
+        s.strip().rstrip("?.!").strip()
+        for s in _SENTENCE_BOUNDARY_RE.split(cleaned)
+        if s.strip()
+    ]
+    collected: List[str] = []
+    seen_collected: set[str] = set()
+    for sent_clean in sentences:
+        if not sent_clean:
             continue
-        left = match.group(1).strip(" ,;:")
-        right = match.group(2).strip(" ,;:")
-        # Support 3-concept lists like "A, B, and C" in the left group
-        left_parts = [p.strip(" ,;:") for p in left.split(",") if p.strip(" ,;:")]
-        clauses = (left_parts + [right]) if 1 <= len(left_parts) <= 2 else [left, right]
-        clauses = _normalize_compound_clauses(clauses)
-        if not all(_is_substantive_clause(c) for c in clauses):
-            return []
-        if idx == 0:
-            return [f"How does {c} work?" for c in clauses]
-        return clauses
+        for idx, pattern in enumerate(_COMPOUND_TEMPLATES):
+            match = pattern.match(sent_clean)
+            if not match:
+                continue
+            left = match.group(1).strip(" ,;:")
+            right = match.group(2).strip(" ,;:")
+            # Support 3-concept lists like "A, B, and C" in the left group
+            left_parts = [p.strip(" ,;:") for p in left.split(",") if p.strip(" ,;:")]
+            clauses = (left_parts + [right]) if 1 <= len(left_parts) <= 2 else [left, right]
+            clauses = _normalize_compound_clauses(clauses)
+            if not all(_is_substantive_clause(c) for c in clauses):
+                break
+            emitted = [f"How does {c} work?" for c in clauses] if idx == 0 else clauses
+            for item in emitted:
+                low = item.lower()
+                if low not in seen_collected:
+                    seen_collected.add(low)
+                    collected.append(item)
+            break
 
-    return []
+    return collected

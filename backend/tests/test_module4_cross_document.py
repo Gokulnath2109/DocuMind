@@ -269,3 +269,103 @@ def test_stage_timer_accumulates_repeated_stages_and_preserves_total():
         v for k, v in timings.items() if k != "total_backend_ms" and isinstance(v, (int, float))
     )
     assert timings["total_backend_ms"] >= stage_sum
+
+
+def test_compound_query_with_trailing_instruction_sentence_decomposes_and_balances_docs():
+    # A & B: Multi-sentence compound query decomposes sentence-locally without crossing boundaries
+    q_multi = "How do Python variables and k-NN classifiers work? Explain both concepts separately."
+    assert extract_compound_subqueries(q_multi) == [
+        "How does Python variables work?",
+        "How does k-NN classifiers work?",
+    ]
+    assert extract_compound_subqueries("How do Python variables and k-NN classifiers work?") == [
+        "How does Python variables work?",
+        "How does k-NN classifiers work?",
+    ]
+    # C: Independent sentences must NOT be combined across sentence boundaries
+    assert extract_compound_subqueries("Explain the EM algorithm. Retrieve X and Y.") == []
+
+    # E: Isolated RetrievalService returns both Python variables and k-NN results
+    settings = Settings(default_top_k=5, reranker_max_candidates=20)
+    emb = MagicMock()
+
+    def _embed_query(text: str):
+        tag = 1.0 if "python" in text.lower() else 2.0
+        return MagicMock(vector=[tag] + [0.1] * (settings.qdrant_vector_size - 1))
+
+    emb.embed_query.side_effect = _embed_query
+
+    py_id = "00000000-0000-0000-0000-000000000001"
+    ml_id = "00000000-0000-0000-0000-000000000002"
+    py_chunk = RetrievedChunk(
+        chunk_id="py-var",
+        document_id=py_id,
+        chunk_index=10,
+        content="A variable is a name that refers to a value.",
+        similarity_score=0.80,
+        source_metadata={"page_number": 36},
+    )
+    ml_chunk = RetrievedChunk(
+        chunk_id="ml-knn",
+        document_id=ml_id,
+        chunk_index=66,
+        content="The k-nearest neighbours (k-NN) classifier predicts labels from nearest points.",
+        similarity_score=0.88,
+        source_metadata={"page_number": 29},
+    )
+
+    qdrant = MagicMock()
+
+    def _search_points(query_vector, top_k, min_score=None, filters=None, owner_id=None):
+        return [py_chunk, ml_chunk] if query_vector[0] == 1.0 else [ml_chunk, py_chunk]
+
+    qdrant.search_points.side_effect = _search_points
+
+    def _scroll_kw(query_terms, limit, filters=None, owner_id=None):
+        joined = " ".join(t.lower() for t in query_terms)
+        if "python" in joined and "variables" in joined:
+            return [py_chunk]
+        if "classifiers" in joined or "nn" in joined:
+            return [ml_chunk]
+        return [ml_chunk]
+
+    qdrant.scroll_keyword_candidates.side_effect = _scroll_kw
+
+    class _DualReranker:
+        def rerank(self, query, chunks, top_n=None):
+            return [c.model_copy(update={"rerank_score": 1.0}) for c in chunks]
+
+        def rerank_with_queries(self, queries_and_chunks, top_n=None):
+            out = []
+            for sq, ch in queries_and_chunks:
+                if "python" in sq.lower() and ch.document_id == py_id:
+                    score = 3.6
+                elif "k-nn" in sq.lower() and ch.document_id == ml_id:
+                    score = 4.0
+                else:
+                    score = -2.0
+                out.append(ch.model_copy(update={"rerank_score": score}))
+            out.sort(key=lambda x: x.rerank_score, reverse=True)
+            return out
+
+    svc = RetrievalService(
+        settings=settings,
+        embedding_service=emb,
+        qdrant_repository=qdrant,
+        reranker=_DualReranker(),
+    )
+    res = svc.search(
+        RetrievalSearchRequest(
+            query=q_multi,
+            search_mode="hybrid",
+            top_k=5,
+            rerank=True,
+            deduplicate=True,
+            select_context=True,
+            metadata_aware=True,
+        ),
+        owner_id="owner-1",
+    )
+    doc_ids = {c.document_id for c in res.results}
+    assert py_id in doc_ids
+    assert ml_id in doc_ids

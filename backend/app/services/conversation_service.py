@@ -408,6 +408,7 @@ class ConversationService:
                             "sources": [
                                 s.model_dump(mode="json") for s in item["sources"]
                             ],
+                            "provisional": bool(item.get("provisional", False)),
                             "retrieval_metadata": item[
                                 "retrieval_metadata"
                             ].model_dump(mode="json"),

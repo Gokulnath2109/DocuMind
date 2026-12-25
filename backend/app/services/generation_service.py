@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 import re
-from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Sequence
 
 from app.core.config import Settings
 from app.core.context_selector import order_adjacent_chunks
@@ -258,6 +258,14 @@ def _is_insufficient_answer(answer_text: str) -> bool:
     return False
 
 
+def _is_truncated_finish_reason(finish_reason: Optional[str]) -> bool:
+    """Return True if the provider finish_reason indicates output-token truncation."""
+    if not finish_reason:
+        return False
+    norm = finish_reason.strip().lower()
+    return norm in {"max_tokens", "length", "max_length", "truncated"} or "max_token" in norm
+
+
 def _classify_context_sufficiency(
     answer_text: str,
     valid_source_numbers: Optional[set[int]] = None,
@@ -289,11 +297,102 @@ def _classify_context_sufficiency(
     if _is_insufficient_answer(answer_text) and not has_valid_citation:
         return "insufficient", sorted(invalid_cites)
 
+    if valid_source_numbers and not has_valid_citation:
+        return "partial", sorted(invalid_cites)
+
     return "sufficient", sorted(invalid_cites)
+
+
+def _finalize_generation_checks(
+    answer_text: str,
+    valid_source_numbers: set[int],
+    finish_reason: Optional[str],
+    warnings: List[str],
+) -> tuple[Literal["sufficient", "partial", "insufficient"], Literal["completed", "incomplete", "insufficient_context"], bool]:
+    """Validate citations, zero-citation grounding, and output truncation consistently."""
+    context_sufficiency, invalid_cites = _classify_context_sufficiency(
+        answer_text,
+        valid_source_numbers=valid_source_numbers,
+    )
+    valid_cites, _ = _extract_citation_numbers(
+        answer_text,
+        valid_source_numbers=valid_source_numbers,
+    )
+    if invalid_cites:
+        warnings.append(
+            f"Answer referenced non-existent source numbers: {invalid_cites}."
+        )
+    if valid_source_numbers and not valid_cites and context_sufficiency != "insufficient":
+        warnings.append(
+            "Answer did not include valid inline [Source N] citations; grounding could not be verified."
+        )
+
+    is_truncated = _is_truncated_finish_reason(finish_reason)
+    if is_truncated:
+        warnings.append(
+            f"Generation was truncated (finish_reason={finish_reason}); the answer may be incomplete."
+        )
+
+    if context_sufficiency == "insufficient":
+        warnings.append(
+            "The LLM indicated that the retrieved context does not contain sufficient information."
+        )
+        return context_sufficiency, "insufficient_context", True
+
+    if context_sufficiency == "partial" and not (
+        valid_source_numbers and not valid_cites
+    ):
+        warnings.append(
+            "The retrieved context only partially answered the question; missing details were not inferred."
+        )
+
+    status_val: Literal["completed", "incomplete", "insufficient_context"] = (
+        "incomplete" if is_truncated else "completed"
+    )
+    return context_sufficiency, status_val, False
 
 
 class GenerationService:
     """Orchestrates Modules 7 & 8 retrieval with provider-independent LLM generation."""
+
+    def _collect_document_metadata_map(
+        self, chunks: Sequence[RetrievedChunk]
+    ) -> Dict[str, Dict[str, str]]:
+        """Collect available filename/title metadata for retrieved documents without inventing fields."""
+        doc_repo = getattr(self._retrieval_service, "_document_repository", None)
+        intel_repo = getattr(self._retrieval_service, "_intelligence_repository", None)
+        if doc_repo is None and intel_repo is None:
+            return {}
+
+        out: Dict[str, Dict[str, str]] = {}
+        seen: set[str] = set()
+        for ch in chunks:
+            doc_id = ch.document_id
+            if not doc_id or doc_id in seen:
+                continue
+            seen.add(doc_id)
+            info: Dict[str, str] = {}
+            if doc_repo is not None:
+                get_doc = getattr(doc_repo, "get_by_id", None)
+                if callable(get_doc):
+                    try:
+                        doc = get_doc(doc_id)
+                        if doc is not None and getattr(doc, "original_filename", None):
+                            info["filename"] = str(doc.original_filename)
+                    except Exception:
+                        pass
+            if intel_repo is not None:
+                get_title = getattr(intel_repo, "get_title_by_document_id", None)
+                if callable(get_title):
+                    try:
+                        title = get_title(doc_id)
+                        if title:
+                            info["title"] = str(title)
+                    except Exception:
+                        pass
+            if info:
+                out[doc_id] = info
+        return out
 
     def _resolve_max_output_tokens(
         self,
@@ -494,10 +593,12 @@ class GenerationService:
                         generation_metadata=default_gen_meta,
                     )
 
+        doc_meta_map = self._collect_document_metadata_map(chunks)
         prompt_bundle = build_rag_prompt(
             request.question,
             chunks,
             conversation_history=conversation_history,
+            document_metadata_by_id=doc_meta_map,
         )
         llm_response = await provider.generate(
             LLMGenerationRequest(
@@ -510,19 +611,13 @@ class GenerationService:
         )
 
         valid_source_nums = {c.source_number for c in citations}
-        context_sufficiency, invalid_cites = _classify_context_sufficiency(
+        context_sufficiency, final_status, insufficient = _finalize_generation_checks(
             llm_response.text,
             valid_source_numbers=valid_source_nums,
+            finish_reason=llm_response.finish_reason,
+            warnings=warnings,
         )
-        if invalid_cites:
-            warnings.append(
-                f"Answer referenced non-existent source numbers: {invalid_cites}."
-            )
-        insufficient = context_sufficiency == "insufficient"
         if insufficient:
-            warnings.append(
-                "The LLM indicated that the retrieved context does not contain sufficient information."
-            )
             return GenerationResponse(
                 question=request.question,
                 answer=INSUFFICIENT_CONTEXT_ANSWER,
@@ -542,15 +637,11 @@ class GenerationService:
                     context_sufficiency="insufficient",
                 ),
             )
-        elif context_sufficiency == "partial":
-            warnings.append(
-                "The retrieved context only partially answered the question; missing details were not inferred."
-            )
 
         return GenerationResponse(
             question=request.question,
             answer=llm_response.text,
-            status="completed",
+            status=final_status,
             context_sufficiency=context_sufficiency,
             insufficient_context=insufficient,
             warnings=warnings,
@@ -771,16 +862,19 @@ class GenerationService:
 
         yield {
             "type": "metadata",
+            "provisional": True,
             "sources": citations,
             "retrieval_metadata": retrieval_meta,
             "provider": provider.provider_name,
             "model": provider.model_name,
         }
 
+        doc_meta_map = self._collect_document_metadata_map(chunks)
         prompt_bundle = build_rag_prompt(
             request.question,
             chunks,
             conversation_history=conversation_history,
+            document_metadata_by_id=doc_meta_map,
         )
         llm_req = LLMGenerationRequest(
             system_prompt=prompt_bundle.system_prompt,
@@ -804,30 +898,19 @@ class GenerationService:
 
         full_text = "".join(collected_parts).strip()
         valid_source_nums = {c.source_number for c in citations}
-        context_sufficiency, invalid_cites = _classify_context_sufficiency(
+        context_sufficiency, final_status, insufficient = _finalize_generation_checks(
             full_text,
             valid_source_numbers=valid_source_nums,
+            finish_reason=finish_reason,
+            warnings=warnings,
         )
-        if invalid_cites:
-            warnings.append(
-                f"Answer referenced non-existent source numbers: {invalid_cites}."
-            )
-        insufficient = context_sufficiency == "insufficient"
-        if insufficient:
-            warnings.append(
-                "The LLM indicated that the retrieved context does not contain sufficient information."
-            )
-        elif context_sufficiency == "partial":
-            warnings.append(
-                "The retrieved context only partially answered the question; missing details were not inferred."
-            )
 
         yield {
             "type": "complete",
             "response": GenerationResponse(
                 question=request.question,
                 answer=INSUFFICIENT_CONTEXT_ANSWER if insufficient else full_text,
-                status="insufficient_context" if insufficient else "completed",
+                status=final_status,
                 context_sufficiency=context_sufficiency,
                 insufficient_context=insufficient,
                 warnings=warnings,

@@ -260,6 +260,7 @@ def test_sse_stream_endpoint_persistence_error_and_cancellation(tmp_path: Path) 
             assert events[0][0] == "status"
             assert events[0][1]["stage"] == "retrieving"
             assert events[1][0] == "start"
+            assert events[1][1]["provisional"] is True
             assert events[1][1]["sources"][0]["document_id"] == "doc-1"
             chunk_events = [e for e in events if e[0] == "chunk"]
             assert len(chunk_events) == 3

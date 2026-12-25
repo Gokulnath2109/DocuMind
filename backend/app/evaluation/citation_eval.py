@@ -11,6 +11,24 @@ _INSUFFICIENT_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+_TOKEN_RE = re.compile(r"\d+(?:\.\d+)+(?:[a-zA-Z](?![A-Za-z0-9]))?|[A-Za-z0-9_]+")
+_GENERIC_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "into", "about",
+        "which", "their", "there", "these", "those", "where", "when", "what",
+        "does", "have", "been", "were", "will", "would", "could", "should",
+        "also", "such", "than", "then", "they", "them", "only", "some", "more",
+        "most", "very", "used", "using", "based", "data", "model", "value",
+    }
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok.lower()
+        for tok in _TOKEN_RE.findall(text or "")
+        if len(tok) >= 3 and tok.lower() not in _GENERIC_STOPWORDS
+    }
 
 
 def evaluate_citations_and_refusal(
@@ -19,7 +37,11 @@ def evaluate_citations_and_refusal(
     contexts: Sequence[str],
     expect_insufficient_context: bool = False,
 ) -> CitationEvalResult:
-    """Evaluate [Source N] validity, sentence citation coverage, and insufficient-context abstention."""
+    """Evaluate [Source N] validity, lexical evidence overlap, and insufficient-context abstention.
+
+    Limitation: lexical token overlap cannot prove semantic entailment or detect subtle
+    logical contradictions when the same keywords appear in both claim and context.
+    """
     cleaned = (answer or "").strip()
     is_refusal = bool(_INSUFFICIENT_RE.search(cleaned))
 
@@ -49,16 +71,16 @@ def evaluate_citations_and_refusal(
         cites_in_sent = [int(m.group(1)) for m in _CITE_RE.finditer(sent)]
         if cites_in_sent:
             cited_sentences += 1
-        sent_tokens = {
-            t.strip(",()[]:;\"'").lower()
-            for t in _CITE_RE.sub("", sent).split()
-            if len(t.strip(",()[]:;\"'")) >= 4
-        }
+        sent_tokens = _content_tokens(_CITE_RE.sub("", sent))
         for num in cites_in_sent:
             if 1 <= num <= len(contexts):
                 total_valid_cite_checks += 1
-                ctx_low = contexts[num - 1].lower()
-                if not sent_tokens or any(tok in ctx_low for tok in sent_tokens):
+                ctx_tokens = _content_tokens(contexts[num - 1])
+                if not sent_tokens:
+                    continue
+                overlap = len(sent_tokens & ctx_tokens)
+                min_required = min(2, len(sent_tokens))
+                if overlap >= min_required and (overlap / len(sent_tokens)) >= 0.25:
                     supported_cites += 1
 
     coverage = round(cited_sentences / len(sentences), 6) if sentences else 0.0

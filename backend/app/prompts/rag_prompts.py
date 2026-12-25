@@ -84,22 +84,43 @@ def _sanitize_untrusted_text(text: str) -> str:
     return sanitize_untrusted_text(text)
 
 
+def _escape_attr(value: str) -> str:
+    return sanitize_untrusted_text(value).replace('"', "&quot;").replace("\n", " ").strip()
+
+
 def build_rag_prompt(
     question: str,
     chunks: Sequence[RetrievedChunk],
     conversation_history: Optional[str] = None,
+    document_metadata_by_id: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> PromptBundle:
     """Build a structured prompt isolating trusted instructions, history, and retrieved chunks."""
     context_blocks = []
     for idx, chunk in enumerate(chunks, start=1):
         location = format_source_location(chunk.source_metadata)
+        meta = chunk.source_metadata or {}
+        doc_extra = (document_metadata_by_id or {}).get(chunk.document_id, {})
+        filename = meta.get("filename") or meta.get("original_filename") or doc_extra.get("filename")
+        title = meta.get("document_title") or meta.get("title") or doc_extra.get("title")
+        heading_path = meta.get("heading_path") or doc_extra.get("heading_path")
+
+        extra_attrs = []
+        if filename:
+            extra_attrs.append(f'filename="{_escape_attr(str(filename))}"')
+        if title:
+            extra_attrs.append(f'title="{_escape_attr(str(title))}"')
+        if heading_path:
+            extra_attrs.append(f'heading_path="{_escape_attr(str(heading_path))}"')
+        extra_attr_str = (" " + " ".join(extra_attrs)) if extra_attrs else ""
+
         safe_content = normalize_math_glyphs(sanitize_untrusted_text(chunk.content))
         block = (
             f'<document_chunk source="Source {idx}" '
             f'document_id="{chunk.document_id}" '
             f'chunk_id="{chunk.chunk_id}" '
             f'chunk_index="{chunk.chunk_index}" '
-            f'content_type="{chunk.content_type}" '
+            f'content_type="{chunk.content_type}"'
+            f'{extra_attr_str} '
             f'{location}>\n'
             f"{safe_content}\n"
             f"</document_chunk>"

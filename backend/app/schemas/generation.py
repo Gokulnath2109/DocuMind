@@ -100,7 +100,7 @@ class GenerationResponse(BaseModel):
 
     question: str
     answer: str
-    status: Literal["completed", "insufficient_context"]
+    status: Literal["completed", "incomplete", "insufficient_context"]
     context_sufficiency: Literal["sufficient", "partial", "insufficient"] = "sufficient"
     insufficient_context: bool
     warnings: List[str] = Field(default_factory=list)
