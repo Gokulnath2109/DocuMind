@@ -364,6 +364,40 @@ export function ChatPanel({
                   </div>
                 )}
 
+                {!isUser &&
+                  !msg.isStreaming &&
+                  sufficiency !== 'insufficient' &&
+                  (() => {
+                    const extraWarnings = (msg.warnings || []).filter(
+                      (w) =>
+                        w &&
+                        !w.includes('partially answered the question')
+                    );
+                    const finishReason = String(
+                      msg.generation_metadata?.finish_reason || ''
+                    ).toLowerCase();
+                    const isTruncated =
+                      finishReason === 'max_tokens' ||
+                      finishReason === 'length' ||
+                      finishReason.includes('max_token');
+                    if (
+                      isTruncated &&
+                      !extraWarnings.some((w) =>
+                        w.toLowerCase().includes('truncated')
+                      )
+                    ) {
+                      extraWarnings.unshift(
+                        'Generation was truncated; the answer may be incomplete.'
+                      );
+                    }
+                    if (extraWarnings.length === 0) return null;
+                    return (
+                      <div className="chat-warning chat-warning--partial">
+                        {extraWarnings.join(' ')}
+                      </div>
+                    );
+                  })()}
+
                 <div className="chat-message__content">
                   {isUser ? (
                     msg.content
