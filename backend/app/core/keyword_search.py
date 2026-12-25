@@ -7,7 +7,8 @@ from typing import Dict, List, Sequence, Tuple
 
 from app.schemas.retrieval import RetrievedChunk
 
-_WORD_RE = re.compile(r"\d+(?:\.\d+)+|\w+")
+_WORD_RE = re.compile(r"\d+(?:\.\d+)+(?:[a-zA-Z](?![A-Za-z0-9]))?|\w+")
+_UNSUFFIXED_DOTTED_RE = re.compile(r"^\d+(?:\.\d+)+$")
 
 _STOPWORDS = frozenset(
     {
@@ -59,6 +60,19 @@ def tokenize_keywords(text: str, remove_stopwords: bool = True) -> List[str]:
     return filtered if filtered else tokens
 
 
+def _term_tf(counts: Counter[str], term: str) -> int:
+    """Return term frequency, allowing unsuffixed dotted IDs (10.16) to match suffixed forms (10.16a)."""
+    tf = counts.get(term, 0)
+    if _UNSUFFIXED_DOTTED_RE.match(term):
+        prefix_len = len(term) + 1
+        tf += sum(
+            v
+            for k, v in counts.items()
+            if len(k) == prefix_len and k.startswith(term) and k[-1].isalpha()
+        )
+    return tf
+
+
 def score_bm25(
     query_tokens: Sequence[str],
     documents: Sequence[Tuple[str, str]],
@@ -78,7 +92,7 @@ def score_bm25(
         counts = Counter(tokens)
         doc_tokens.append((chunk_id, counts, len(tokens)))
         for term in unique_query_terms:
-            if counts.get(term, 0) > 0:
+            if _term_tf(counts, term) > 0:
                 df[term] += 1
 
     num_docs = len(doc_tokens)
@@ -91,7 +105,7 @@ def score_bm25(
     for chunk_id, counts, doc_len in doc_tokens:
         score = 0.0
         for term in unique_query_terms:
-            tf = counts.get(term, 0)
+            tf = _term_tf(counts, term)
             if tf == 0:
                 continue
             term_df = df.get(term, 0)

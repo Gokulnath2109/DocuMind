@@ -1,9 +1,60 @@
 """Context selection within configurable chunk, token, and character budgets."""
 
-from typing import List, Tuple
+from collections import defaultdict
+from typing import Dict, List, Tuple
 
 from app.core.chunker import estimate_token_count
 from app.schemas.retrieval import RetrievedChunk
+
+
+def order_adjacent_chunks(chunks: List[RetrievedChunk]) -> List[RetrievedChunk]:
+    """Restore ascending chunk_index order for contiguous chunks from the same document.
+
+    Preserves relevance ordering across non-adjacent chunks and across distinct documents.
+    """
+    if len(chunks) <= 1:
+        return list(chunks)
+
+    by_doc: Dict[str, List[RetrievedChunk]] = defaultdict(list)
+    for chunk in chunks:
+        by_doc[chunk.document_id].append(chunk)
+
+    # Map (document_id, chunk_id) -> sorted contiguous run it belongs to
+    run_for_chunk: Dict[Tuple[str, str], List[RetrievedChunk]] = {}
+    for doc_id, doc_chunks in by_doc.items():
+        if len(doc_chunks) <= 1:
+            continue
+        sorted_doc = sorted(doc_chunks, key=lambda c: c.chunk_index)
+        current_run: List[RetrievedChunk] = [sorted_doc[0]]
+        for ch in sorted_doc[1:]:
+            if ch.chunk_index <= current_run[-1].chunk_index + 1:
+                current_run.append(ch)
+            else:
+                if len(current_run) > 1:
+                    for item in current_run:
+                        run_for_chunk[(doc_id, item.chunk_id)] = current_run
+                current_run = [ch]
+        if len(current_run) > 1:
+            for item in current_run:
+                run_for_chunk[(doc_id, item.chunk_id)] = current_run
+
+    ordered: List[RetrievedChunk] = []
+    emitted_ids: set[Tuple[str, str]] = set()
+    for chunk in chunks:
+        chunk_key = (chunk.document_id, chunk.chunk_id)
+        if chunk_key in emitted_ids:
+            continue
+        run = run_for_chunk.get(chunk_key)
+        if run is not None:
+            for item in run:
+                item_key = (item.document_id, item.chunk_id)
+                if item_key not in emitted_ids:
+                    ordered.append(item)
+                    emitted_ids.add(item_key)
+        else:
+            ordered.append(chunk)
+            emitted_ids.add(chunk_key)
+    return ordered
 
 
 def select_context_chunks(
@@ -42,5 +93,7 @@ def select_context_chunks(
 
     if preserve_document_order and len(selected) > 1:
         selected.sort(key=lambda c: (c.document_id, c.chunk_index))
+    elif len(selected) > 1:
+        selected = order_adjacent_chunks(selected)
 
     return selected, used_tokens

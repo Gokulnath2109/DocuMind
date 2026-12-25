@@ -403,7 +403,7 @@ _DOTTED_ID_RE_LOCAL = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
 _QUALIFIED_ID_SCAN_RE = re.compile(
     r"(?:\b(?P<qual>methods?|algorithms?|alg\.?|equations?|eqs?\.?|figures?|figs?\.?|"
     r"tables?|tbls?\.?|sections?|secs?\.?|subsections?|subsecs?\.?)\s*)?"
-    r"[([]?(?P<num>\d+\.\d+(?:\.\d+)?)[)\]]?(?P<part>[a-z])?(?!\d)",
+    r"[([]?(?P<num>\d+\.\d+(?:\.\d+)?)(?P<part>[a-z])?[)\]]?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SENTENCE_BOUNDARY_RE = re.compile(r"[.?!]\s+")
@@ -445,6 +445,7 @@ def extract_qualified_identifiers(query: str) -> List[tuple[Optional[str], str]]
 
     for m in _QUALIFIED_ID_SCAN_RE.finditer(query):
         num = m.group("num")
+        part = (m.group("part") or "").lower()
         raw_qual = m.group("qual")
         qual = _canonical_qualifier(raw_qual)
         between = query[last_end : m.start()]
@@ -456,7 +457,8 @@ def extract_qualified_identifiers(query: str) -> List[tuple[Optional[str], str]]
             active_list_qual = None
         last_end = m.end()
 
-        key = (qual, num)
+        full_num = f"{num}{part}" if part and qual in ("equation", None) else num
+        key = (qual, full_num)
         if key not in seen:
             seen.add(key)
             results.append(key)

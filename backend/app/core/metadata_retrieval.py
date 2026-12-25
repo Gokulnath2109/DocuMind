@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from app.core.query_understanding import QueryMetadataIntent, extract_qualified_identifiers
 from app.schemas.retrieval import RetrievedChunk
 
-_WORD_RE = re.compile(r"\b\d+(?:\.\d+)+|\w+")
+_WORD_RE = re.compile(r"\b\d+(?:\.\d+)+(?:[a-zA-Z](?![A-Za-z0-9]))?|\w+")
 _DOTTED_ID_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?)\b")
 _STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for",
@@ -27,11 +27,12 @@ def is_equation_definition(content: str, num: str) -> bool:
     """Return True if *num* appears as a standalone/display equation label rather than a prose back-ref."""
     if not content or not num:
         return False
+    suffix_opt = "" if num[-1].isalpha() else "[a-z]?"
     # Standalone line "(10.13)" or end-of-equation punctuation "..., (10.15)" or ". (10.14)"
-    if re.search(rf"(?:^|\n)\s*\({re.escape(num)}[a-z]?\)\s*[.,;:]?\s*(?:\n|$)", content):
+    if re.search(rf"(?:^|\n)\s*\({re.escape(num)}{suffix_opt}\)\s*[.,;:]?\s*(?:\n|$)", content):
         return True
     # Equation number right after comma/period at end of display math line, not preceded by "into/in/from/to/see/equation"
-    for m in re.finditer(rf"(?<![\d.])\({re.escape(num)}[a-z]?\)", content):
+    for m in re.finditer(rf"(?<![\d.])\({re.escape(num)}{suffix_opt}\)", content):
         prefix = content[max(0, m.start() - 25) : m.start()].lower()
         if not re.search(r"\b(?:into|in|from|using|according\s+to|solving|see|equation|eq\.?)\s*$", prefix):
             after = content[m.end() : m.end() + 4]
@@ -164,9 +165,12 @@ def compute_metadata_alignment(
                 if is_equation_definition(chunk.content, num):
                     matched_dotted.append(f"{qual or 'eq'}:{num}:def")
                     id_weight_sum += 1.15
-                elif re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", chunk.content, re.IGNORECASE):
-                    matched_dotted.append(f"{qual}:{num}" if qual else num)
-                    id_weight_sum += 0.35
+                else:
+                    suffix_opt = "" if num[-1].isalpha() else "(?:[a-z])?"
+                    end_bound = r"(?![\da-z])" if num[-1].isalpha() else r"(?!\d)"
+                    if re.search(rf"(?<![\d.]){re.escape(num)}{suffix_opt}{end_bound}", chunk.content, re.IGNORECASE):
+                        matched_dotted.append(f"{qual}:{num}" if qual else num)
+                        id_weight_sum += 0.35
         if matched_dotted:
             ratio = min(1.2, id_weight_sum / len(q_qualified))
             score += 0.40 * ratio

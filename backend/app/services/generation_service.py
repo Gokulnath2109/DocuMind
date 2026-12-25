@@ -6,6 +6,7 @@ import re
 from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional
 
 from app.core.config import Settings
+from app.core.context_selector import order_adjacent_chunks
 from app.core.keyword_search import tokenize_keywords
 from app.core.query_understanding import extract_qualified_identifiers
 from app.llm.base import BaseLLMProvider, LLMGenerationRequest
@@ -370,6 +371,8 @@ class GenerationService:
         else:
             retrieval_resp = self._retrieval_service.search(retrieval_req)
         chunks = retrieval_resp.results
+        if not request.preserve_document_order and len(chunks) > 1:
+            chunks = order_adjacent_chunks(chunks)
 
         retrieval_meta = RetrievalMetadataSummary(
             search_mode=retrieval_resp.search_mode,
@@ -619,6 +622,8 @@ class GenerationService:
         else:
             retrieval_resp = self._retrieval_service.search(retrieval_req)
         chunks = retrieval_resp.results
+        if not request.preserve_document_order and len(chunks) > 1:
+            chunks = order_adjacent_chunks(chunks)
 
         retrieval_meta = RetrievalMetadataSummary(
             search_mode=retrieval_resp.search_mode,

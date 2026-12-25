@@ -34,22 +34,66 @@ Rules:
 5. Output ONLY the rewritten standalone query text—no quotes, no explanations, no preamble."""
 
 _STRUCTURAL_SELF_CONTAINED_RE = re.compile(
-    r"\b(?:chapter|ch\.?|section|sec\.?|subsection|page|pg\.?|book|document)\b",
+    r"\b(?:chapter|ch\.?|section|sec\.?|subsection|subsec\.?|page|pg\.?|book|document)\b",
+    re.IGNORECASE,
+)
+_FILENAME_REF_RE = re.compile(
+    r"\b[A-Za-z0-9_\-]+\.(?:pdf|docx|pptx|txt|csv|xlsx|xls)\b",
     re.IGNORECASE,
 )
 _UNRESOLVED_PRONOUN_RE = re.compile(
     r"\b(?:it|its|it's|they|them|their|theirs|he|she|former|latter|above|previous|earlier)\b",
     re.IGNORECASE,
 )
+_SENTENCE_SPLIT_RE = re.compile(r"[.?!]+\s+")
+_CONNECTOR_PREFIX_RE = re.compile(
+    r"^(?:in|from|within|under|on|of)\s+",
+    re.IGNORECASE,
+)
+_DOTTED_ID_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?[a-z]?)\b", re.IGNORECASE)
+_TRUNCATED_TRAILING_NUM_RE = re.compile(r"(?<!\.)\b\d+\.$")
 _PRESERVE_TOKENS_RE = re.compile(
-    r"(?:\b(?:chapter|ch\.?)\s+(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
-    r"|\b(?:subsection|section|sec\.?)\s+\d+(?:\.\d+)+\b"
-    r"|\b(?:on\s+)?(?:page|pg\.?|p\.)\s*\d{1,4}\b"
-    r"|\b[A-Za-z0-9_\-]+\.(?:pdf|docx|pptx|txt|csv|xlsx|xls)\b"
-    r"|\b(?:[A-Za-z0-9\-]+\s+){1,3}(?:book|document|manual|guide|paper|file)\b"
+    r"(?:\b(?:(?:in|from|within|under|on|of)\s+)?(?:chapter|ch\.?)\s+(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
+    r"|\b(?:(?:in|from|within|under|on|of)\s+)?(?:subsection|subsec\.?|section|sec\.?)\s+\d+(?:\.\d+)+\b"
+    r"|\b(?:(?:in|from|within|under|on)\s+)?(?:page|pg\.?|p\.)\s*\d{1,4}\b"
+    r"|\b(?:method|algorithm|alg\.?|equation|equations|eq\.?|eqs\.?|figure|fig\.?|table|tbl\.?)\s+\(?\d+(?:\.\d+)+[a-z]?\)?"
+    r"|\b(?:(?:in|from|within|under|on)\s+)?[A-Za-z0-9_\-]+\.(?:pdf|docx|pptx|txt|csv|xlsx|xls)\b"
+    r"|\b(?:(?:in|from|within|under|on)\s+)?(?:[A-Za-z0-9\-]+\s+){1,3}(?:book|document|manual|guide|paper|file)\b"
     r"|\bonly\b)",
     re.IGNORECASE,
 )
+
+
+def _is_truncated_finish_reason(finish_reason: Optional[str]) -> bool:
+    """Return True if the provider finish_reason indicates output-token truncation."""
+    if not finish_reason:
+        return False
+    norm = finish_reason.strip().lower()
+    return norm in {"max_tokens", "length", "max_length", "truncated"} or "max_token" in norm
+
+
+def _contains_token_boundary(haystack_lower: str, needle_lower: str) -> bool:
+    """Check whether needle_lower appears in haystack_lower with safe identifier boundaries."""
+    pattern = rf"(?<![A-Za-z0-9.]){re.escape(needle_lower)}(?![A-Za-z0-9.])"
+    return bool(re.search(pattern, haystack_lower))
+
+
+def _is_corrupted_rewrite(original: str, rewritten: str) -> bool:
+    """Detect truncated numbers, unbalanced parens, or lost dotted identifiers."""
+    if not rewritten or len(rewritten) > 600:
+        return True
+    if _TRUNCATED_TRAILING_NUM_RE.search(rewritten) and not _TRUNCATED_TRAILING_NUM_RE.search(
+        original.strip()
+    ):
+        return True
+    if original.count("(") == original.count(")") and rewritten.count("(") != rewritten.count(")"):
+        return True
+    rewritten_low = rewritten.lower()
+    for m in _DOTTED_ID_RE.finditer(original):
+        ident = m.group(1).lower()
+        if not _contains_token_boundary(rewritten_low, ident):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -81,10 +125,23 @@ class FollowupQueryResolver:
         cleaned = question.strip()
         if not cleaned:
             return False
-        # Self-contained structural/document queries (e.g. "Use that page only" with "page 32 of the Python book")
-        # should not be rewritten unless they also contain an unresolved pronoun like "it"/"its"/"they".
-        if _STRUCTURAL_SELF_CONTAINED_RE.search(cleaned) and not _UNRESOLVED_PRONOUN_RE.search(cleaned):
-            return False
+        # Self-contained structural/document queries (e.g. "page 32 of the Python book")
+        # should not be rewritten unless they contain a cross-turn unresolved pronoun.
+        has_structural_or_file = bool(
+            _STRUCTURAL_SELF_CONTAINED_RE.search(cleaned)
+            or _FILENAME_REF_RE.search(cleaned)
+        )
+        if has_structural_or_file:
+            if not _UNRESOLVED_PRONOUN_RE.search(cleaned):
+                return False
+            sentences = [s for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
+            if len(sentences) >= 2 and not _UNRESOLVED_PRONOUN_RE.search(sentences[0]):
+                return False
+            words_all = cleaned.split()
+            if len(words_all) >= 14 and not _UNRESOLVED_PRONOUN_RE.search(
+                " ".join(words_all[:6])
+            ):
+                return False
         if _FOLLOWUP_PATTERNS.search(cleaned):
             return True
         words = cleaned.split()
@@ -129,12 +186,13 @@ class FollowupQueryResolver:
         )
 
         provider = self._provider_factory(self._settings, provider_name)
+        token_budget = max(256, min(512, len(question.split()) * 4 + 64))
         llm_resp = await provider.generate(
             LLMGenerationRequest(
                 system_prompt=_REWRITE_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
                 temperature=0.0,
-                max_output_tokens=64,
+                max_output_tokens=token_budget,
                 timeout_seconds=(
                     timeout_seconds
                     if timeout_seconds is not None
@@ -142,21 +200,52 @@ class FollowupQueryResolver:
                 ),
             )
         )
-        rewritten = llm_resp.text.strip().strip('"').strip("'")
-        if not rewritten or len(rewritten) > 400:
+        if _is_truncated_finish_reason(getattr(llm_resp, "finish_reason", None)):
             return FollowupResolution(
                 original_question=question,
                 resolved_query=question,
                 was_rewritten=False,
             )
+
+        rewritten = llm_resp.text.strip().strip('"').strip("'")
+        if not rewritten or len(rewritten) > 600:
+            return FollowupResolution(
+                original_question=question,
+                resolved_query=question,
+                was_rewritten=False,
+            )
+        if _TRUNCATED_TRAILING_NUM_RE.search(rewritten) and not _TRUNCATED_TRAILING_NUM_RE.search(
+            question.strip()
+        ):
+            return FollowupResolution(
+                original_question=question,
+                resolved_query=question,
+                was_rewritten=False,
+            )
+
         # Preserve any explicit document/structural constraints from the original question
-        missing_constraints = [
-            m.group(0).strip()
-            for m in _PRESERVE_TOKENS_RE.finditer(question)
-            if m.group(0).strip().lower() not in rewritten.lower()
-        ]
+        missing_constraints: list[str] = []
+        seen_cores: set[str] = set()
+        rewritten_low = rewritten.lower()
+        for m in _PRESERVE_TOKENS_RE.finditer(question):
+            raw_tok = " ".join(m.group(0).strip().split())
+            core_tok = _CONNECTOR_PREFIX_RE.sub("", raw_tok).strip()
+            core_low = core_tok.lower()
+            if not core_low or core_low in seen_cores:
+                continue
+            if not _contains_token_boundary(rewritten_low, core_low):
+                seen_cores.add(core_low)
+                missing_constraints.append(raw_tok)
         if missing_constraints:
             rewritten = f"{rewritten} {' '.join(missing_constraints)}".strip()
+
+        if _is_corrupted_rewrite(question, rewritten):
+            return FollowupResolution(
+                original_question=question,
+                resolved_query=question,
+                was_rewritten=False,
+            )
+
         was_changed = rewritten.lower() != question.strip().lower()
         return FollowupResolution(
             original_question=question,

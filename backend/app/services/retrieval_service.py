@@ -1063,8 +1063,10 @@ class RetrievalService:
             return bool(
                 re.search(rf"\b(?:table|tbl\.?)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
             )
+        suffix_opt = "" if num[-1].isalpha() else "(?:[a-z])?"
+        end_bound = r"(?![\da-z])" if num[-1].isalpha() else r"(?!\d)"
         return bool(
-            re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", content, re.IGNORECASE)
+            re.search(rf"(?<![\d.]){re.escape(num)}{suffix_opt}{end_bound}", content, re.IGNORECASE)
         )
 
     @staticmethod
