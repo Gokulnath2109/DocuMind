@@ -12,6 +12,7 @@ from app.llm.base import BaseLLMProvider, LLMGenerationRequest
 from app.llm.factory import create_llm_provider
 from app.prompts.rag_prompts import INSUFFICIENT_CONTEXT_ANSWER, build_rag_prompt
 from app.schemas.generation import (
+    DocumentDisambiguationCandidate,
     GenerationMetadataSummary,
     GenerationRequest,
     GenerationResponse,
@@ -393,7 +394,35 @@ class GenerationService:
         if not chunks:
             mc = retrieval_resp.metadata_constraints or {}
             explicit_mc = mc.get("explicit") or {}
-            if mc.get("no_matching_content") and explicit_mc:
+            doc_res = mc.get("document_resolution") or {}
+            disamb_candidates: List[DocumentDisambiguationCandidate] = []
+            pending_q: Optional[str] = None
+            if doc_res.get("status") == "ambiguous" and doc_res.get("candidates"):
+                disamb_candidates = [
+                    DocumentDisambiguationCandidate(
+                        document_id=str(c["document_id"]),
+                        filename=str(c["filename"]),
+                    )
+                    for c in doc_res["candidates"]
+                    if c.get("document_id") and c.get("filename")
+                ]
+                pending_q = request.question
+                ref_label = doc_res.get("requested_reference") or "your query"
+                answer_text = (
+                    f"Multiple documents match '{ref_label}'. "
+                    "Please select the document you want to search:"
+                )
+                warn_msg = (
+                    f"Ambiguous document reference '{ref_label}' matched multiple documents."
+                )
+            elif mc.get("missing_qualified_identifier"):
+                missing_id = mc["missing_qualified_identifier"]
+                answer_text = (
+                    f"{INSUFFICIENT_CONTEXT_ANSWER} "
+                    f"No matching content for {missing_id} was found in the selected document."
+                )
+                warn_msg = f"Requested identifier '{missing_id}' was not found in the selected document."
+            elif mc.get("no_matching_content") and explicit_mc:
                 constraint_desc = ", ".join(f"{k}={v}" for k, v in explicit_mc.items())
                 answer_text = (
                     f"{INSUFFICIENT_CONTEXT_ANSWER} "
@@ -411,6 +440,8 @@ class GenerationService:
                 insufficient_context=True,
                 warnings=[warn_msg],
                 sources=[],
+                disambiguation_candidates=disamb_candidates,
+                pending_question=pending_q,
                 retrieval_metadata=retrieval_meta,
                 generation_metadata=default_gen_meta,
             )
@@ -612,7 +643,35 @@ class GenerationService:
         if not chunks:
             mc = retrieval_resp.metadata_constraints or {}
             explicit_mc = mc.get("explicit") or {}
-            if mc.get("no_matching_content") and explicit_mc:
+            doc_res = mc.get("document_resolution") or {}
+            disamb_candidates_stream: List[DocumentDisambiguationCandidate] = []
+            pending_q_stream: Optional[str] = None
+            if doc_res.get("status") == "ambiguous" and doc_res.get("candidates"):
+                disamb_candidates_stream = [
+                    DocumentDisambiguationCandidate(
+                        document_id=str(c["document_id"]),
+                        filename=str(c["filename"]),
+                    )
+                    for c in doc_res["candidates"]
+                    if c.get("document_id") and c.get("filename")
+                ]
+                pending_q_stream = request.question
+                ref_label = doc_res.get("requested_reference") or "your query"
+                answer_text = (
+                    f"Multiple documents match '{ref_label}'. "
+                    "Please select the document you want to search:"
+                )
+                warn_msg = (
+                    f"Ambiguous document reference '{ref_label}' matched multiple documents."
+                )
+            elif mc.get("missing_qualified_identifier"):
+                missing_id = mc["missing_qualified_identifier"]
+                answer_text = (
+                    f"{INSUFFICIENT_CONTEXT_ANSWER} "
+                    f"No matching content for {missing_id} was found in the selected document."
+                )
+                warn_msg = f"Requested identifier '{missing_id}' was not found in the selected document."
+            elif mc.get("no_matching_content") and explicit_mc:
                 constraint_desc = ", ".join(f"{k}={v}" for k, v in explicit_mc.items())
                 answer_text = (
                     f"{INSUFFICIENT_CONTEXT_ANSWER} "
@@ -640,6 +699,8 @@ class GenerationService:
                     insufficient_context=True,
                     warnings=[warn_msg],
                     sources=[],
+                    disambiguation_candidates=disamb_candidates_stream,
+                    pending_question=pending_q_stream,
                     retrieval_metadata=retrieval_meta,
                     generation_metadata=default_gen_meta,
                 ),

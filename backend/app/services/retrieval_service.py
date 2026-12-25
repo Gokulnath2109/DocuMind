@@ -364,10 +364,17 @@ class RetrievalService:
                 )
                 if doc_resolution.status in {"unmatched", "ambiguous"}:
                     transparency = intent.to_transparency_dict()
+                    cand_set = set(doc_resolution.candidate_ids)
+                    candidate_docs = [
+                        {"document_id": d.document_id, "filename": d.original_filename}
+                        for d in owned_docs
+                        if d.document_id in cand_set
+                    ]
                     transparency["document_resolution"] = {
                         "status": doc_resolution.status,
                         "requested_reference": doc_resolution.requested_reference,
                         "candidate_ids": doc_resolution.candidate_ids,
+                        "candidates": candidate_docs,
                     }
                     transparency["no_matching_content"] = True
                     return RetrievalSearchResponse(
@@ -669,6 +676,7 @@ class RetrievalService:
             results = self._blend_rerank_with_prior(results, pre_rerank_ranks)
             if use_metadata_aware and intent is not None and results:
                 results = apply_metadata_reranking(results, cleaned_query, intent)
+                results = self._filter_unrelated_method_sections(results, qualified_ids)
             if (
                 effective_filters
                 and (effective_filters.chapter_number or effective_filters.chapter)
@@ -715,6 +723,25 @@ class RetrievalService:
 
         # Enforce explicit document_id and structural constraints across all retrieval stages.
         results = self._enforce_structural_constraints(results, effective_filters)
+
+        # When a specific qualified identifier (e.g. Method 10.3, Figure 10.3, Table 2.1)
+        # is requested inside a scoped document and no retrieved chunk matches it,
+        # do not return unrelated chunks as substitutes.
+        missing_qualified_id: Optional[str] = None
+        if (
+            effective_filters is not None
+            and effective_filters.document_id is not None
+            and len(qualified_ids) == 1
+        ):
+            qual, num = qualified_ids[0]
+            if qual in ("method", "algorithm", "figure", "table", "equation") and not any(
+                self._chunk_matches_qualified_id(c, qual, num) for c in results
+            ):
+                results = []
+                no_matching_content = True
+                missing_qualified_id = (
+                    f"Equation ({num})" if qual == "equation" else f"{qual.title()} {num}"
+                )
 
         if (
             effective_filters is not None
@@ -946,6 +973,8 @@ class RetrievalService:
             transparency["parsed_filter_applied"] = parsed_filter_applied
             transparency["parsed_filter_fallback"] = parsed_filter_fallback
             transparency["no_matching_content"] = bool(not results and (parsed_filter_applied or effective_filters is not None))
+            if missing_qualified_id is not None:
+                transparency["missing_qualified_identifier"] = missing_qualified_id
             if doc_resolution is not None and doc_resolution.status != "none":
                 transparency["document_resolution"] = {
                     "status": doc_resolution.status,
@@ -1020,7 +1049,11 @@ class RetrievalService:
             return False
         if qual == "method":
             return bool(
-                re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
+                re.search(rf"\bmethod\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
+            )
+        if qual == "algorithm":
+            return bool(
+                re.search(rf"\balgorithm\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE)
             )
         if qual == "figure":
             return bool(
@@ -1033,6 +1066,34 @@ class RetrievalService:
         return bool(
             re.search(rf"(?<![\d.]){re.escape(num)}(?:[a-z])?(?!\d)", content, re.IGNORECASE)
         )
+
+    @staticmethod
+    def _filter_unrelated_method_sections(
+        chunks: list[RetrievedChunk],
+        qualified_ids: list[tuple[Optional[str], str]],
+    ) -> list[RetrievedChunk]:
+        """When a qualified method/algorithm block is found, exclude other-section bare-number collisions."""
+        method_items = [(qual, num) for qual, num in qualified_ids if qual in ("method", "algorithm")]
+        if len(method_items) != 1 or len(qualified_ids) != 1 or len(chunks) <= 1:
+            return chunks
+
+        target_qual, target_num = method_items[0]
+        block_sections = {
+            str((c.source_metadata or {}).get("section_number") or "")
+            for c in chunks
+            if is_method_block(c.content, target_num, qualifier=target_qual)
+        }
+        block_sections.discard("")
+        if not block_sections:
+            return chunks
+
+        filtered = [
+            c
+            for c in chunks
+            if RetrievalService._chunk_matches_qualified_id(c, target_qual, target_num)
+            or str((c.source_metadata or {}).get("section_number") or "") in block_sections
+        ]
+        return filtered if filtered else chunks
 
     @staticmethod
     def _prioritize_identifier_coverage(
@@ -1058,14 +1119,14 @@ class RetrievalService:
                 continue
 
             # Rank definition chunks / method blocks ahead of prose back-references
-            if qual == "method":
-                matching.sort(key=lambda ch: (0 if is_method_block(ch.content, num) else 1))
+            if qual in ("method", "algorithm"):
+                matching.sort(key=lambda ch: (0 if is_method_block(ch.content, num, qualifier=qual) else 1))
             elif qual in ("equation", None):
                 matching.sort(key=lambda ch: (0 if is_equation_definition(ch.content, num) else 1))
 
             best_is_def = (
-                is_method_block(matching[0].content, num)
-                if qual == "method"
+                is_method_block(matching[0].content, num, qualifier=qual)
+                if qual in ("method", "algorithm")
                 else is_equation_definition(matching[0].content, num)
             )
 
@@ -1080,8 +1141,8 @@ class RetrievalService:
                     continue
                 already_def_covered = any(
                     (
-                        is_method_block(s.content, num)
-                        if qual == "method"
+                        is_method_block(s.content, num, qualifier=qual)
+                        if qual in ("method", "algorithm")
                         else is_equation_definition(s.content, num)
                     )
                     for s in selected

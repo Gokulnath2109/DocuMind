@@ -6,6 +6,7 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.generation import (
+    DocumentDisambiguationCandidate,
     GenerationMetadataSummary,
     RetrievalMetadataSummary,
     SourceCitation,
@@ -25,6 +26,8 @@ class ChatMessage(BaseModel):
     created_at: datetime
     rewritten_query: Optional[str] = None
     sources: List[SourceCitation] = Field(default_factory=list)
+    disambiguation_candidates: List[DocumentDisambiguationCandidate] = Field(default_factory=list)
+    pending_question: Optional[str] = None
     insufficient_context: Optional[bool] = None
     context_sufficiency: Optional[Literal["sufficient", "partial", "insufficient"]] = None
     warnings: List[str] = Field(default_factory=list)

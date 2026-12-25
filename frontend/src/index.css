@@ -1118,6 +1118,10 @@ a:hover {
   .dash-row--core { grid-template-columns: 1fr; }
 }
 
+.chat-disambiguation { margin-top: var(--space-3); padding: var(--space-3); border-radius: var(--radius-md); background-color: rgba(22, 201, 244, 0.08); border: 1px solid rgba(22, 201, 244, 0.32); display: flex; flex-direction: column; gap: var(--space-2); }
+.chat-disambiguation__label { font-size: 0.78rem; font-weight: 600; color: var(--text-primary); }
+.chat-disambiguation__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
 @media (max-width: 1024px) {
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-grid { grid-template-columns: 1fr; }

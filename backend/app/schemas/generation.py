@@ -88,6 +88,13 @@ class GenerationMetadataSummary(BaseModel):
     context_sufficiency: Optional[Literal["sufficient", "partial", "insufficient"]] = None
 
 
+class DocumentDisambiguationCandidate(BaseModel):
+    """Owner-scoped candidate document offered when a query reference is ambiguous."""
+
+    document_id: str
+    filename: str
+
+
 class GenerationResponse(BaseModel):
     """Response contract for POST /api/generation/answer."""
 
@@ -98,5 +105,7 @@ class GenerationResponse(BaseModel):
     insufficient_context: bool
     warnings: List[str] = Field(default_factory=list)
     sources: List[SourceCitation] = Field(default_factory=list)
+    disambiguation_candidates: List[DocumentDisambiguationCandidate] = Field(default_factory=list)
+    pending_question: Optional[str] = None
     retrieval_metadata: RetrievalMetadataSummary
     generation_metadata: GenerationMetadataSummary

@@ -40,13 +40,14 @@ def is_equation_definition(content: str, num: str) -> bool:
     return False
 
 
-def is_method_block(content: str, num: str) -> bool:
+def is_method_block(content: str, num: str, qualifier: str = "method") -> bool:
     """Return True if *content* contains the actual algorithm/method block for *num*."""
     if not content or not num:
         return False
-    if re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}\s*:", content, re.IGNORECASE):
+    kw = "algorithm" if qualifier == "algorithm" else "method"
+    if re.search(rf"\b{kw}\s+{re.escape(num)}\s*:", content, re.IGNORECASE):
         return True
-    has_method = bool(re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE))
+    has_method = bool(re.search(rf"\b{kw}\s+{re.escape(num)}(?!\d)", content, re.IGNORECASE))
     has_pseudocode = bool(
         re.search(r"\b(?:Data|Result|Input|Output)\s*:", content)
         or re.search(r"\buntil\s+convergence\b", content, re.IGNORECASE)
@@ -144,11 +145,11 @@ def compute_metadata_alignment(
     id_weight_sum = 0.0
     if q_qualified and chunk.content:
         for qual, num in q_qualified:
-            if qual == "method":
-                if is_method_block(chunk.content, num):
+            if qual in ("method", "algorithm"):
+                if is_method_block(chunk.content, num, qualifier=qual):
                     matched_dotted.append(f"{qual}:{num}:block")
                     id_weight_sum += 1.25
-                elif re.search(rf"\b(?:method|algorithm)\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE):
+                elif re.search(rf"\b{qual}\s+{re.escape(num)}(?!\d)", chunk.content, re.IGNORECASE):
                     matched_dotted.append(f"{qual}:{num}")
                     id_weight_sum += 0.65
             elif qual == "figure":

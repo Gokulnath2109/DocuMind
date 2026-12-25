@@ -1,5 +1,7 @@
 """FastAPI application entry point."""
 
+import os
+import threading
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -8,15 +10,42 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.db.session import close_cached_engines
 from app.repositories.qdrant_repository import close_cached_qdrant_clients
+from app.services.embedding_service import get_cached_embedding_model
+from app.services.reranker_service import get_cached_reranker_model
+
+
+def warm_retrieval_models(settings: Settings) -> None:
+    """Preload cached embedding and CrossEncoder models in thread-safe singletons."""
+    try:
+        get_cached_embedding_model(
+            settings.embedding_model_name, settings.embedding_device
+        )
+    except Exception:
+        pass
+    if settings.reranker_enabled_default or settings.reranker_model_name:
+        try:
+            get_cached_reranker_model(
+                settings.reranker_model_name, settings.reranker_device
+            )
+        except Exception:
+            pass
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and clean shutdown of local resources."""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        settings = get_settings()
+        threading.Thread(
+            target=warm_retrieval_models,
+            args=(settings,),
+            name="documind-model-warmup",
+            daemon=True,
+        ).start()
     yield
     close_cached_qdrant_clients()
     close_cached_engines()

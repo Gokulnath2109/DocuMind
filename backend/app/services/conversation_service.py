@@ -266,6 +266,8 @@ class ConversationService:
                 resolution.resolved_query if resolution.was_rewritten else None
             ),
             sources=gen_resp.sources,
+            disambiguation_candidates=gen_resp.disambiguation_candidates,
+            pending_question=gen_resp.pending_question,
             insufficient_context=gen_resp.insufficient_context,
             context_sufficiency=gen_resp.context_sufficiency,
             warnings=gen_resp.warnings,
@@ -450,6 +452,8 @@ class ConversationService:
                             else None
                         ),
                         sources=gen_resp.sources,
+                        disambiguation_candidates=gen_resp.disambiguation_candidates,
+                        pending_question=gen_resp.pending_question,
                         insufficient_context=gen_resp.insufficient_context,
                         context_sufficiency=gen_resp.context_sufficiency,
                         warnings=gen_resp.warnings,

@@ -413,8 +413,10 @@ def _canonical_qualifier(raw_qual: Optional[str]) -> Optional[str]:
     if not raw_qual:
         return None
     q = raw_qual.lower().rstrip(".")
-    if q.startswith(("method", "algorithm", "alg")):
+    if q.startswith("method"):
         return "method"
+    if q.startswith(("algorithm", "alg")):
+        return "algorithm"
     if q.startswith(("equation", "eq")):
         return "equation"
     if q.startswith(("figure", "fig")):
@@ -537,6 +539,8 @@ def extract_compound_subqueries(query: str) -> List[str]:
         for qual, num in qualified_ids:
             if qual == "method":
                 sq = f"Method {num}"
+            elif qual == "algorithm":
+                sq = f"Algorithm {num}"
             elif qual == "equation":
                 sq = f"Equation ({num})"
             elif qual == "figure":

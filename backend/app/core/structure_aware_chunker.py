@@ -148,6 +148,63 @@ def _prepare_blocks(structured_doc: StructuredDocument) -> List[_PreparedBlock]:
     return prepared
 
 
+def _norm_header_text(text: str) -> str:
+    """Normalize punctuation/whitespace for running-header comparison."""
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def _strip_trailing_running_headers(groups: List[List[_PreparedBlock]]) -> List[List[_PreparedBlock]]:
+    """Remove trailing page-top running-header/page-number blocks that belong to the next group's section."""
+    if len(groups) < 2:
+        return groups
+
+    cleaned: List[List[_PreparedBlock]] = []
+    for idx, g in enumerate(groups):
+        if idx + 1 >= len(groups) or len(g) < 2:
+            cleaned.append(g)
+            continue
+
+        next_g = groups[idx + 1]
+        next_rep = next((b for b in next_g if not b.is_heading), next_g[0])
+        next_labels = {
+            _norm_header_text(lbl)
+            for lbl in (next_rep.section, next_rep.subsection, next_rep.chapter)
+            if lbl
+        }
+        if not next_labels:
+            cleaned.append(g)
+            continue
+
+        # Identify trailing blocks on the final page of g when g started on an earlier page
+        pages_in_g = [b.page_number for b in g if b.page_number is not None]
+        if not pages_in_g or min(pages_in_g) >= max(pages_in_g):
+            cleaned.append(g)
+            continue
+        last_page = max(pages_in_g)
+
+        trim_idx = len(g)
+        while trim_idx > 1:
+            tail = g[trim_idx - 1]
+            if tail.page_number != last_page or len(tail.text) > 140:
+                break
+            norm_tail = _norm_header_text(tail.text)
+            is_page_num = tail.text.strip().isdigit() and len(tail.text.strip()) <= 4
+            is_next_running_hdr = bool(norm_tail and norm_tail in next_labels)
+            if is_page_num or is_next_running_hdr:
+                trim_idx -= 1
+            else:
+                break
+
+        # Only strip if we actually found a running-header match (don't strip standalone page numbers alone)
+        removed = g[trim_idx:]
+        has_header_match = any(
+            _norm_header_text(b.text) in next_labels for b in removed
+        )
+        cleaned.append(g[:trim_idx] if has_header_match else g)
+
+    return cleaned
+
+
 def _group_by_hierarchy(blocks: List[_PreparedBlock]) -> List[List[_PreparedBlock]]:
     """Stage 2: Partition prepared blocks into contiguous hierarchy groups, carrying heading-only openers into their first child section."""
     if not blocks:
@@ -165,6 +222,8 @@ def _group_by_hierarchy(blocks: List[_PreparedBlock]) -> List[List[_PreparedBloc
             current_key = blk.hierarchy_key
     if current:
         groups.append(current)
+
+    groups = _strip_trailing_running_headers(groups)
 
     # Merge heading-only group into the following group when both share the same chapter
     merged_groups: List[List[_PreparedBlock]] = []

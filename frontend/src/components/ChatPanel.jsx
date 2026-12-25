@@ -101,6 +101,18 @@ export function ChatPanel({
     });
   };
 
+  const handleSelectDisambiguationDocument = async (candidate, pendingQuestion) => {
+    if (!candidate?.document_id || !pendingQuestion?.trim() || sending) return;
+    setSelectedDocumentId(candidate.document_id);
+    await onSendMessage(pendingQuestion, {
+      search_mode: searchMode,
+      provider: provider || null,
+      rerank,
+      select_context: true,
+      filters: { document_id: candidate.document_id },
+    });
+  };
+
   const handleSubmit = async (event) => {
     event.preventDefault();
     await submitQuestion();
@@ -367,6 +379,39 @@ export function ChatPanel({
                     </span>
                   )}
                 </div>
+
+                {!isUser &&
+                  !msg.isStreaming &&
+                  Array.isArray(msg.disambiguation_candidates) &&
+                  msg.disambiguation_candidates.length > 0 && (
+                    <div
+                      className="chat-disambiguation"
+                      role="group"
+                      aria-label="Select matching document"
+                    >
+                      <span className="chat-disambiguation__label">
+                        Choose a document to continue:
+                      </span>
+                      <div className="chat-disambiguation__actions">
+                        {msg.disambiguation_candidates.map((cand) => (
+                          <button
+                            key={cand.document_id}
+                            type="button"
+                            className="btn btn--secondary btn--xs"
+                            disabled={sending}
+                            onClick={() =>
+                              handleSelectDisambiguationDocument(
+                                cand,
+                                msg.pending_question
+                              )
+                            }
+                          >
+                            {cand.filename}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 {!isUser && msg.sources && msg.sources.length > 0 && (() => {
                   const citedNumbers = extractCitedSourceNumbers(msg.content);
